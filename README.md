@@ -89,8 +89,8 @@ vpofa6_v8/
 
 1. **Clone the repository**:
    ```bash
-   git clone https://github.com/Mmadrb/vpofa6_v8.git
-   cd vpofa6_v8
+   git clone https://github.com/Mmadrb/Volume-Profile-Order-Flow-Analysis-VPOFA.git
+   cd Volume-Profile-Order-Flow-Analysis-VPOFA
    ```
 
 2. **Set up a virtual environment**:
