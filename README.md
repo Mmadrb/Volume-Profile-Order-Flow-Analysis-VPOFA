@@ -107,6 +107,55 @@ vpofa6_v8/
 
 ---
 
+## 🚀 How to Run It
+
+To get the system up and running quickly, follow these steps:
+
+### 1. Environment Setup
+Ensure you have Python 3.11+ installed. It is highly recommended to use a virtual environment.
+```bash
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+pip install -e .
+```
+
+### 2. Configuration
+Copy the template environment file and fill in your details:
+```bash
+cp .env.example .env
+```
+Key configurations to set in `.env`:
+- `VPOFA6_MODE`: Choose between `research`, `paper`, `testnet`, or `live`.
+- `EXCHANGE_API_KEY` & `EXCHANGE_SECRET`: Required for `testnet` and `live` modes.
+
+### 3. Execution Modes
+
+#### A. Research & Backtesting (No API Keys Required)
+Run a full pipeline on synthetic data to verify the installation:
+```bash
+vpofa6 --symbol BTC/USDT --timeframe 1h --bars 1000
+```
+Run a detailed backtest on historical data:
+```bash
+vpofa6 backtest --symbol BTC/USDT --timeframe 1h --bars 5000 --v8
+```
+
+#### B. Paper Trading (Live Data, Simulated Orders)
+Simulate trading against real-time market data without risking capital:
+```bash
+vpofa6-paper --exchange binance --symbols BTC/USDT,ETH/USDT --timeframe 1h
+```
+
+#### C. Live Trading (Real Capital)
+> ⚠️ **Caution**: This will execute real trades. Ensure you have tested your strategy in Paper mode first.
+```bash
+# Set VPOFA6_CONFIRM_LIVE_TRADING=yes in your .env
+vpofa6-live --exchange binance --symbols BTC/USDT --timeframe 1h --live
+```
+
+---
+
 ## 📖 Usage
 
 ### Research & Training
