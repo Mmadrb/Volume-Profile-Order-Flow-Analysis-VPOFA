@@ -209,3 +209,9 @@ Contributions are welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for gui
 ## 📞 Contact
 
 Project maintained by [Mmadrb](https://github.com/Mmadrb).
+
+---
+
+## 🏷️ Keywords & Tags
+
+`#TradingBot` `#MachineLearning` `#CryptoTrading` `#QuantitativeFinance` `#AlgorithmicTrading` `#Python` `#CatBoost` `#Backtesting` `#OrderFlow` `#VolumeProfile` `#FinTech` `#DeepLearning` `#RiskManagement` `#BinanceAPI` `#CCXT` `#MLOps` `#XAI`
