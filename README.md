@@ -202,7 +202,37 @@ This project is licensed under the **Apache License 2.0**. See the [LICENSE](LIC
 
 ## 🤝 Contributing
 
-Contributions are welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+We welcome contributions from the community! Whether you are fixing a bug, adding a new feature, or improving documentation, your help is appreciated.
+
+### How to Contribute
+
+1.  **Fork the Repository**: Create your own fork of the project to work on.
+2.  **Clone the Fork**:
+    ```bash
+    git clone https://github.com/YOUR_USERNAME/Volume-Profile-Order-Flow-Analysis-VPOFA.git
+    ```
+3.  **Create a Branch**: Use a descriptive name for your branch:
+    ```bash
+    git checkout -b feature/your-feature-name
+    ```
+4.  **Make Your Changes**: Ensure your code follows the project's style and includes necessary tests.
+5.  **Commit Your Changes**:
+    ```bash
+    git commit -m "Add a brief description of your changes"
+    ```
+6.  **Push to Your Fork**:
+    ```bash
+    git push origin feature/your-feature-name
+    ```
+7.  **Submit a Pull Request**: Open a PR against the `master` branch of the main repository.
+
+### Areas for Improvement
+- **New Exchange Adapters**: Help us support more venues.
+- **ML Models**: Integrate new architectures or improve existing ones.
+- **Risk Management**: Add more sophisticated risk metrics and circuit breakers.
+- **Documentation**: Clarify usage or add more examples.
+
+Please refer to [CONTRIBUTING.md](CONTRIBUTING.md) for more detailed guidelines on our coding standards and development workflow.
 
 ---
 
