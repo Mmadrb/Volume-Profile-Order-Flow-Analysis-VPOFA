@@ -194,6 +194,27 @@ The system is configured via environment variables or a `.env` file. Key variabl
 
 ---
 
+## 🗺️ Roadmap & Future Plans
+
+The VPOFA project is continuously evolving. Here is what we have planned for the future:
+
+### Phase 1: Enhanced Intelligence (Short-term)
+- [ ] **Sentiment Analysis**: Integration of social media and news sentiment features.
+- [ ] **Reinforcement Learning (RL)**: Advanced RL agents for dynamic position sizing and execution.
+- [ ] **Hyperparameter Auto-Tuning**: Integration with Optuna for automated model optimization.
+
+### Phase 2: Institutional Connectivity (Medium-term)
+- [ ] **DEX Support**: Integration with decentralized exchanges (e.g., dYdX, Hyperliquid).
+- [ ] **Low-Latency C++ Core**: Rewriting critical path execution modules in C++ for ultra-low latency.
+- [ ] **FIX Protocol Support**: Native FIX integration for institutional liquidity providers.
+
+### Phase 3: Advanced Analytics (Long-term)
+- [ ] **Multi-Asset Support**: Extending the framework to Equities, Forex, and Commodities.
+- [ ] **Web Dashboard**: A real-time monitoring and strategy management web interface.
+- [ ] **Decentralized Model Governance**: Using blockchain for verifiable model training and performance audits.
+
+---
+
 ## 📜 License
 
 This project is licensed under the **Apache License 2.0**. See the [LICENSE](LICENSE) file for details.
