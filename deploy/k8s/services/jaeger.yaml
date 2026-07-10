@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: jaeger
+  namespace: vpofa6-v8
+  labels:
+    app: jaeger
+    app.kubernetes.io/part-of: vpofa6-v8
+spec:
+  type: ClusterIP
+  selector:
+    app: jaeger
+  ports:
+    - port: 16686
+      targetPort: 16686
+      protocol: TCP
+      name: http
