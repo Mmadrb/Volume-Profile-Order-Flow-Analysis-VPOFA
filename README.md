@@ -1,10 +1,16 @@
 # VPOFA v4.3.1 (Kronos integration)
 
-VPOFA is a Volume Profile / order-flow research tool with an optional
-LightGBM layer, an optional Kronos forecast layer and a paper/testnet
-execution service. **No model is shipped.** The repository has code and
-tests only. You must train your own model from data. Nothing here promises
-a profit or a win rate.
+## About
+
+VPOFA is a tool for studying cryptocurrency markets. It looks at trading
+volume, price movement, and order-flow information to help identify possible
+buy and sell setups. It also includes optional machine-learning forecasts,
+backtesting, and a dashboard for viewing the results.
+
+The project is intended for research and education. It does not guarantee
+profits, and it does not include a ready-made trading model. You must train
+your own model using your own data. The execution service supports paper
+trading and Binance testnet only; live-money trading is not supported.
 
 ## Files
 
