@@ -1,268 +1,102 @@
-# VPOFA V8: Production-Grade ML Trading System
+# VPOFA v4.3.1 (Kronos integration)
 
-> **Advanced machine learning framework for cryptocurrency perpetual futures trading.**
-> v8.0.0 — Featuring full live/paper execution, security hardening, and high-fidelity backtesting.
+VPOFA is a Volume Profile / order-flow research tool with an optional
+LightGBM layer, an optional Kronos forecast layer and a paper/testnet
+execution service. **No model is shipped.** The repository has code and
+tests only. You must train your own model from data. Nothing here promises
+a profit or a win rate.
 
-[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-yellow.svg)](LICENSE)
+## Files
 
-> ⚠️ **RISK WARNING**: Trading cryptocurrency perpetual futures involves substantial risk of loss. This software is provided for research and educational purposes only. Past performance does not guarantee future results. Never trade with money you cannot afford to lose.
+| File | Purpose |
+| --- | --- |
+| `ml_dashboard.py` | Streamlit dashboard (data, signals, ML training, backtest, Kronos, decisions, auto-execute). |
+| `ml_pipeline.py` | Features, labels, walk-forward training, backtest, drift monitor, model save/load. |
+| `decision_engine.py` | One shared decision rule (`decide_bar`) for live cards and backtest. |
+| `kronos_engine.py` | Kronos forecasts, 12 forecast features, cache, evaluation, calibration. |
+| `storage.py` | SQLite helpers (`kronos_forecasts` table and settings key). |
+| `execution_service.py` | Separate process: paper/testnet orders, protective orders, reconcile, metrics. |
+| `fetch_binance_data.py` | Binance monthly kline downloader with checksum and SHA-256 data hash. |
+| `vendor/kronos/` | Kronos source (MIT license). |
+| `tests/` | Pytest suite (fake Kronos predictor and fake exchange; no network). |
 
----
+## Install and run
 
-## 🚀 Overview
-
-**VPOFA V8** (Volume Profile Order Flow Analysis) is a sophisticated, modular algorithmic trading system built for the cryptocurrency perpetual futures market. It integrates advanced machine learning (CatBoost, DeepLOB, Informer) with a robust execution engine and professional-grade risk management.
-
-The system is designed for four operational modes:
-- **Research**: Strategy development and backtesting on historical data.
-- **Paper**: Real-time simulation against live market data without financial risk.
-- **Testnet**: Live execution on exchange testnets.
-- **Live**: Production trading with real capital (requires explicit confirmation).
-
----
-
-## ✨ Key Features
-
-### 🧠 Advanced Machine Learning
-- **Multi-Model Support**: Includes CatBoost, DeepLOB, Informer, N-BEATS, PatchTST, and TFT.
-- **Causal Feature Engineering**: Rolling volume profiles, order flow imbalance, and CVD features without look-ahead bias.
-- **Model Governance**: Checksummed model files, automated model cards, and drift-triggered retraining.
-- **Explainable AI (XAI)**: SHAP and LIME integration for interpreting model decisions.
-
-### ⚡ Professional Execution Engine
-- **Smart Order Router (SOR)**: Intelligent venue selection and order splitting.
-- **Broker Adapters**: Native support for Binance, Bybit, OKX, Alpaca, IBKR, MT5, and Oanda.
-- **Idempotency**: Client Order IDs (COID) prevent duplicate submissions.
-- **Reconciliation**: Continuous alignment between internal ledger and exchange state.
-
-### 🛡️ Institutional-Grade Risk Management
-- **Emergency Kill Switch**: Immediate order cancellation and position flattening.
-- **Circuit Breakers**: Drawdown-based halts (daily, weekly, trailing).
-- **Position Sizing**: Regime-conditioned Kelly sizing and volatility-adjusted exposure.
-- **Stress Testing**: Monte Carlo simulations and Value-at-Risk (VaR) analysis.
-
-### 📊 Observability & MLOps
-- **Structured Logging**: JSON-based logging for easy ingestion.
-- **Audit Trails**: Immutable append-only logs for every trade event.
-- **Monitoring**: Prometheus-style metrics and real-time monitor CLI.
-- **CI/CD**: Integrated GitHub Actions for automated testing and deployment.
-
----
-
-## 🛠️ Technologies Used
-
-| Category | Tools & Libraries |
-| :--- | :--- |
-| **Language** | Python 3.11+ |
-| **Machine Learning** | CatBoost, Scikit-Learn, Optuna, ONNX |
-| **Data Processing** | Pandas, NumPy, PyArrow, SciPy |
-| **Trading Connectivity** | CCXT, Alpaca-Trade-API, MetaTrader5 |
-| **Infrastructure** | Redis, SQLite, S3, Docker, Kubernetes |
-| **Observability** | Structlog, Prometheus, MLflow |
-
----
-
-## 📂 Project Structure
-
-```text
-vpofa6_v8/
-├── application/          # Command handlers and services
-├── domain/               # Core business logic and entities
-├── drift/                # Data and performance drift detection
-├── ensemble/             # Model stacking and weighting logic
-├── execution/            # Order routing and broker adapters
-├── feature_store/        # Offline/Online feature management
-├── infrastructure/       # Database, Cache, and Storage implementations
-├── ml/                   # Model architectures (DeepLOB, Informer, etc.)
-├── mlops/                # CI/CD, Docker, and K8s manifests
-├── model_registry/       # Model versioning and bias auditing
-├── orderflow/            # CVD, Footprint, and LOB analysis
-├── risk/                 # Portfolio risk and stress testing
-├── rl/                   # Reinforcement Learning environments
-└── xai/                  # Explainability (SHAP, LIME)
-```
-
----
-
-## 📥 Installation
-
-1. **Clone the repository**:
-   ```bash
-   git clone https://github.com/Mmadrb/Volume-Profile-Order-Flow-Analysis-VPOFA.git
-   cd Volume-Profile-Order-Flow-Analysis-VPOFA
-   ```
-
-2. **Set up a virtual environment**:
-   ```bash
-   python3 -m venv venv
-   source venv/bin/activate
-   ```
-
-3. **Install dependencies**:
-   ```bash
-   pip install -r requirements.txt
-   pip install -e .
-   ```
-
----
-
-## 🚀 How to Run It
-
-To get the system up and running quickly, follow these steps:
-
-### 1. Environment Setup
-Ensure you have Python 3.11+ installed. It is highly recommended to use a virtual environment.
 ```bash
-python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-pip install -e .
+# from the workspace root
+.venv/bin/pip install -r "VPOFA v4.0/requirements-dev.txt"
+.venv/bin/pip install -r "VPOFA v4.0/requirements-kronos.txt"
+.venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
+# optional: exact tested versions
+.venv/bin/pip install -r "VPOFA v4.0/constraints.txt"
+
+# tests
+.venv/bin/python -m pytest "VPOFA v4.0/tests" -q
+
+# dashboard
+.venv/bin/python -m streamlit run "VPOFA v4.0/ml_dashboard.py"
 ```
 
-### 2. Configuration
-Copy the template environment file and fill in your details:
+Kronos is off by default (`use_kronos=False`). The default path behaves
+like v4.2.
+
+## Models and keys
+
+- Trained models go to `vpofa_models/`. Each save writes `<file>.sha256`.
+  `TrainedModel.load(path)` checks the SHA-256 and refuses a file outside
+  `vpofa_models/` (or an explicit `trusted_dir`). Joblib files are still
+  pickle-based: load only files you made.
+- API keys come from environment variables only (`VPOFA_API_KEY`,
+  `VPOFA_API_SECRET` for testnet, `VPOFA_EXEC_TOKEN` for the execution
+  service). The dashboard shows only the last 4 characters. Never put keys
+  in a file or in the UI.
+- Execution stays paper/testnet only. Testnet needs
+  `VPOFA_EXEC_APPROVE_TESTNET=YES`. There is no live-money mode.
+
+## Kronos time and cache
+
+Measured on 2 CPU cores with `Kronos-mini`, 400-bar lookback, 10-bar
+forecast, 1 sample: about **0.7 s per bar**. The cost grows with the sample
+count: 8 samples is about 8 times one sample. A first run over 600 candles
+therefore takes minutes, not seconds. Forecasts are cached per bar under
+`data/kronos_cache/`; the cache key includes a hash of the OHLCV window and
+the forecast settings, so a cached run is near-instant. Do not forecast on
+an open candle: the dashboard drops it and says so.
+
+## Data
+
+Download frozen Binance history (kept out of git):
+
 ```bash
-cp .env.example .env
+.venv/bin/python "VPOFA v4.0/fetch_binance_data.py" --symbols BTCUSDT ETHUSDT --timeframe 4h --start 2024-01
 ```
-Key configurations to set in `.env`:
-- `VPOFA6_MODE`: Choose between `research`, `paper`, `testnet`, or `live`.
-- `EXCHANGE_API_KEY` & `EXCHANGE_SECRET`: Required for `testnet` and `live` modes.
 
-### 3. Execution Modes
+Output goes to `VPOFA v4.0/data/binance/` with a SHA-256 data hash.
+`data/` is ignored by git and is not in the code archive.
 
-#### A. Research & Backtesting (No API Keys Required)
-Run a full pipeline on synthetic data to verify the installation:
+## Execution service
+
 ```bash
-vpofa6 --symbol BTC/USDT --timeframe 1h --bars 1000
-```
-Run a detailed backtest on historical data:
-```bash
-vpofa6 backtest --symbol BTC/USDT --timeframe 1h --bars 5000 --v8
+.venv/bin/python "VPOFA v4.0/execution_service.py"
 ```
 
-#### B. Paper Trading (Live Data, Simulated Orders)
-Simulate trading against real-time market data without risking capital:
-```bash
-vpofa6-paper --exchange binance --symbols BTC/USDT,ETH/USDT --timeframe 1h
-```
+HTTP API: `GET /health`, `/state`, `/trades`, `/audit`, `/metrics`,
+`/reconcile`; `POST /orders`, `/mark`, `/kill`, `/unlock`, `/reconcile`.
+Orders use the states PENDING, OPEN, CLOSED, FAILED, CANCELLED, UNKNOWN.
+A PENDING row is written before the exchange call. Testnet entries place a
+reduce-only stop and take-profit on the exchange. A stop failure closes the
+position at once and sets the kill switch. `reconcile` runs at start and
+compares rows with the exchange.
 
-#### C. Live Trading (Real Capital)
-> ⚠️ **Caution**: This will execute real trades. Ensure you have tested your strategy in Paper mode first.
-```bash
-# Set VPOFA6_CONFIRM_LIVE_TRADING=yes in your .env
-vpofa6-live --exchange binance --symbols BTC/USDT --timeframe 1h --live
-```
+Supported testnet: Binance USDⓈ-M testnet (ccxt sandbox, symbol names like
+`BTC/USDT:USDT`). The real-exchange path is not tested with live keys.
 
----
+## Reports and limits
 
-## 📖 Usage
-
-### Research & Training
-```bash
-# Run the pipeline on synthetic data
-vpofa6 --symbol BTC/USDT --timeframe 1h --bars 3000
-
-# Train a new model
-vpofa6 train --symbol BTC/USDT --timeframe 1h --live
-```
-
-### Backtesting
-```bash
-# Run a high-fidelity backtest
-vpofa6 backtest --symbol BTC/USDT --timeframe 1h --bars 5000 --v8 --use-historical-funding
-```
-
-### Live Trading
-```bash
-# 1. Setup your environment variables
-cp .env.example .env
-# Edit .env with your API keys and trading preferences
-
-# 2. Start live trading (Paper mode by default)
-vpofa6-live --exchange binance --symbols BTC/USDT --timeframe 1h
-```
-
----
-
-## ⚙️ Configuration
-
-The system is configured via environment variables or a `.env` file. Key variables include:
-- `VPOFA6_MODE`: `research`, `paper`, `testnet`, or `live`.
-- `VPOFA6_CONFIRM_LIVE_TRADING`: Set to `yes` to enable real money trading.
-- `EXCHANGE_API_KEY` / `EXCHANGE_SECRET`: Your exchange credentials.
-
----
-
-## 🗺️ Roadmap & Future Plans
-
-The VPOFA project is continuously evolving. Here is what we have planned for the future:
-
-### Phase 1: Enhanced Intelligence (Short-term)
-- [ ] **Sentiment Analysis**: Integration of social media and news sentiment features.
-- [ ] **Reinforcement Learning (RL)**: Advanced RL agents for dynamic position sizing and execution.
-- [ ] **Hyperparameter Auto-Tuning**: Integration with Optuna for automated model optimization.
-
-### Phase 2: Institutional Connectivity (Medium-term)
-- [ ] **DEX Support**: Integration with decentralized exchanges (e.g., dYdX, Hyperliquid).
-- [ ] **Low-Latency C++ Core**: Rewriting critical path execution modules in C++ for ultra-low latency.
-- [ ] **FIX Protocol Support**: Native FIX integration for institutional liquidity providers.
-
-### Phase 3: Advanced Analytics (Long-term)
-- [ ] **Multi-Asset Support**: Extending the framework to Equities, Forex, and Commodities.
-- [ ] **Web Dashboard**: A real-time monitoring and strategy management web interface.
-- [ ] **Decentralized Model Governance**: Using blockchain for verifiable model training and performance audits.
-
----
-
-## 📜 License
-
-This project is licensed under the **Apache License 2.0**. See the [LICENSE](LICENSE) file for details.
-
----
-
-## 🤝 Contributing
-
-We welcome contributions from the community! Whether you are fixing a bug, adding a new feature, or improving documentation, your help is appreciated.
-
-### How to Contribute
-
-1.  **Fork the Repository**: Create your own fork of the project to work on.
-2.  **Clone the Fork**:
-    ```bash
-    git clone https://github.com/YOUR_USERNAME/Volume-Profile-Order-Flow-Analysis-VPOFA.git
-    ```
-3.  **Create a Branch**: Use a descriptive name for your branch:
-    ```bash
-    git checkout -b feature/your-feature-name
-    ```
-4.  **Make Your Changes**: Ensure your code follows the project's style and includes necessary tests.
-5.  **Commit Your Changes**:
-    ```bash
-    git commit -m "Add a brief description of your changes"
-    ```
-6.  **Push to Your Fork**:
-    ```bash
-    git push origin feature/your-feature-name
-    ```
-7.  **Submit a Pull Request**: Open a PR against the `master` branch of the main repository.
-
-### Areas for Improvement
-- **New Exchange Adapters**: Help us support more venues.
-- **ML Models**: Integrate new architectures or improve existing ones.
-- **Risk Management**: Add more sophisticated risk metrics and circuit breakers.
-- **Documentation**: Clarify usage or add more examples.
-
-Please refer to [CONTRIBUTING.md](CONTRIBUTING.md) for more detailed guidelines on our coding standards and development workflow.
-
----
-
-## 📞 Contact
-
-Project maintained by [Mmadrb](https://github.com/Mmadrb).
-
----
-
-## 🏷️ Keywords & Tags
-
-`#TradingBot` `#MachineLearning` `#CryptoTrading` `#QuantitativeFinance` `#AlgorithmicTrading` `#Python` `#CatBoost` `#Backtesting` `#OrderFlow` `#VolumeProfile` `#FinTech` `#DeepLearning` `#RiskManagement` `#BinanceAPI` `#CCXT` `#MLOps` `#XAI`
+- Backtest PnL is net of entry and exit fees. The report says "simplified
+  margin and flat funding": funding is not modelled from real history.
+- Fewer than 30 trades gives a "small sample" warning and bootstrap 95%
+  confidence intervals.
+- The drift monitor uses PSI per feature group (fixed threshold 0.20).
+- No edge claim is possible without many out-of-sample trades on real data.
+  Read `V4.3.1_FIX_PLAN.md` section 2 for the full test plan.

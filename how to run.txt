@@ -1,0 +1,2 @@
+open the terminal
+run: streamlit run ml_dashboard.py

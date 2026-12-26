@@ -1,0 +1,12 @@
+# VPOFA ML — development dependencies (includes tests and the dashboard stack)
+# Install with: pip install -r requirements-dev.txt
+
+-r requirements_ml.txt
+
+streamlit>=1.28.0
+plotly>=5.15.0
+ccxt>=4.1.0
+pandas>=2.0.0
+numpy>=1.24.0
+scipy>=1.11.0
+pytest>=8.0

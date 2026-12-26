@@ -1,0 +1,11 @@
+# VPOFA ML — optional Kronos forecast dependencies (v4.3)
+# Kronos source (MIT) is vendored in vendor/kronos.
+# Install with: pip install -r requirements-kronos.txt
+#
+# CPU-only PyTorch example:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+torch>=2.0.0
+einops==0.8.1
+huggingface_hub==0.33.1
+safetensors==0.6.2
+tqdm>=4.60.0
