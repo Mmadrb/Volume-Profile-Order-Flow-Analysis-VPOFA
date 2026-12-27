@@ -1,16 +1,14 @@
 """
 VPOFA ML Pipeline — v4.3.1
 ==========================
-v4.3 adds optional Kronos foundation-model forecast features and a
-cost-aware decision layer (see kronos_engine.py, decision_engine.py).
-With use_kronos=False (default) the pipeline behaves as in v4.2.
-v4.3.1: one shared decision function for live and backtest, net PnL,
-no test-fold leakage, fail-closed Kronos data, grouped drift PSI.
+The pipeline provides causal volume-profile features, model training,
+walk-forward validation, cost-aware backtesting, and grouped drift monitoring.
+Live and backtest decisions share the same decision rule.
 
 Major changes from v3.0:
 
 IMMEDIATE:
-  - Shared cost settings (cost_settings): labels, backtest, Kronos evaluation, gate
+  - Shared cost settings (cost_settings): labels and backtest
   - Smoothed ATR (10-period SMA) for stop/target distances
   - Kelly minimum raised to 20 closed trades
   - Correlation size reduction: 1/sqrt(n) for grouped signals
@@ -62,9 +60,6 @@ import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr, norm
 
-# v4.3: Kronos forecast feature names (kronos_engine does not import this module).
-from kronos_engine import KRONOS_FEATURES
-
 # FIX 4.1: Targeted suppression only — never silence all warnings globally.
 # Global "ignore" hides LightGBM convergence failures, sklearn leakage
 # heuristics, and pandas index-alignment warnings that are all actionable.
@@ -95,7 +90,7 @@ def _try_import(module_name: str) -> tuple[Any, bool]:
 def check_dependencies() -> dict[str, bool]:
     results: dict[str, bool] = {}
     for pkg in ("lightgbm", "sklearn", "shap", "optuna", "joblib",
-                "catboost", "xgboost", "torch", "huggingface_hub", "websocket",
+                "catboost", "xgboost", "torch", "websocket",
                 "prometheus_client", "river"):
         _, ok = _try_import(pkg)
         results[pkg] = ok
@@ -199,25 +194,6 @@ class MLConfig:
     use_meta_labeling: bool    = False
     meta_label_threshold: float = 0.5
 
-    # v4.3: Kronos foundation-model forecast features and decision gate
-    use_kronos: bool           = False
-    # v4.3.1: split features and gate so the A/B/C/D arms can run separately.
-    # Both default True: with use_kronos=True the v4.3 behaviour is kept.
-    kronos_use_features: bool  = True
-    kronos_use_gate: bool      = True
-    kronos_model: str          = "NeoQuasar/Kronos-mini"
-    kronos_lookback: int       = 400
-    kronos_pred_len: int       = 10
-    kronos_sample_count: int   = 8       # v4.3.1: < 8 gives no usable path share
-    kronos_temperature: float  = 1.0
-    kronos_top_p: float        = 0.9
-    kronos_required: bool      = True        # when use_kronos: no forecast -> NO_TRADE
-    kronos_min_expected_move_atr: float = 0.10   # floor in ATR units (cost floor also applies)
-    kronos_min_edge: float     = 0.10        # min |expected return| / uncertainty
-    kronos_min_up_prob: float  = 0.55        # min probability in the trade direction
-    kronos_max_uncertainty_pct: float = 5.0  # max forecast uncertainty (% of price)
-    kronos_size_scaling: bool  = True
-    kronos_min_size_factor: float = 0.25
 
     # v4.0: Ensemble
     use_ensemble: bool         = False
@@ -328,7 +304,6 @@ FEATURE_GROUPS: dict[str, list[str]] = {
         "mtf_trend_5m", "mtf_trend_15m", "mtf_trend_1h",
         "mtf_rsi_5m", "mtf_rsi_15m", "mtf_rsi_1h",
     ],
-    "kronos": list(KRONOS_FEATURES),   # v4.3: Kronos foundation-model forecast features
     "latent": [],    # v4.0: Autoencoder latent features (dynamic)
 }
 
@@ -1072,6 +1047,25 @@ def compute_smoothed_atr(df: pd.DataFrame, period: int = 14, smooth: int = 10) -
     return atr.rolling(smooth).mean() if smooth > 1 else atr
 
 
+def drop_open_candle(df: pd.DataFrame, timeframe: str, now: Optional[pd.Timestamp] = None) -> tuple[pd.DataFrame, bool]:
+    """Remove the currently forming candle, if the final row has not closed."""
+    if df is None or df.empty:
+        return df, False
+    periods = {"1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min",
+               "1h": "1h", "4h": "4h", "1d": "1d"}
+    delta = pd.Timedelta(periods.get(str(timeframe), "1h"))
+    current = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
+    last = pd.Timestamp(df.index[-1])
+    if last.tzinfo is None:
+        last = last.tz_localize("UTC")
+    else:
+        last = last.tz_convert("UTC")
+    current = current.tz_localize("UTC") if current.tzinfo is None else current.tz_convert("UTC")
+    if current < last + delta:
+        return df.iloc[:-1].copy(), True
+    return df, False
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # FEATURE ENGINEERING — single bar
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1083,7 +1077,6 @@ def engineer_features(
     cfg: MLConfig = ML_CFG,
     lob_feed: Optional[BinanceLOBFeed] = None,
     multi_tf_data: Optional[dict[str, pd.DataFrame]] = None,
-    kronos_features: Optional[dict] = None,
 ) -> dict[str, float]:
     """
     Compute one feature vector for df.iloc[-1].
@@ -1326,11 +1319,6 @@ def engineer_features(
         if fname not in feat:
             feat[fname] = np.nan
 
-    # ── v4.3: Kronos forecast features (current bar forecast, past data only)
-    for fname in KRONOS_FEATURES:
-        val = kronos_features.get(fname, np.nan) if kronos_features else np.nan
-        feat[fname] = _to_float(val)
-
     # ── Latent features placeholder (populated by autoencoder) ────────────
     for fname in FEATURE_GROUPS.get("latent", []):
         feat[fname] = np.nan
@@ -1347,7 +1335,6 @@ def build_feature_matrix(
     vp: Optional[dict] = None,
     cfg: MLConfig = ML_CFG,
     step: int = 1,
-    kronos_df: Optional[pd.DataFrame] = None,
 ) -> pd.DataFrame:
     """Compute feature vectors for every bar.
 
@@ -1511,19 +1498,6 @@ def build_feature_matrix(
         for fname in FEATURE_GROUPS.get(group, []):
             res[fname] = np.nan
 
-    # v4.3: Kronos forecast features come from a precomputed, causal matrix
-    # (kronos_engine.build_kronos_feature_matrix). Without it they stay NaN.
-    if kronos_df is not None and len(kronos_df) > 0:
-        k_aligned = kronos_df.reindex(df.index)
-        for fname in KRONOS_FEATURES:
-            res[fname] = (
-                pd.to_numeric(k_aligned[fname], errors="coerce")
-                if fname in k_aligned.columns else np.nan
-            )
-    else:
-        for fname in KRONOS_FEATURES:
-            res[fname] = np.nan
-
     # FIX 3.2: Replace O(n) scalar iloc loop with vectorised comparisons.
     # FIX 1.2: Use exact equality for regime labels. The original loop used
     #   state_series.iloc[i] = "TRENDING_UP" inside a Python for-loop,
@@ -1663,7 +1637,7 @@ def generate_labels(
     y_return    = np.full(n, np.nan)
     y_valid     = np.zeros(n, dtype=bool)
 
-    # v4.3: shared cost settings (same numbers as backtest, Kronos evaluation, gate)
+    # Shared cost settings used by labels and backtests.
     _costs = cost_settings(cfg)
     tc = _costs["round_trip_cost"]
     slip_per_side = _costs["slippage_per_side"]
@@ -1984,7 +1958,6 @@ class TrainedModel:
                     "n_features": len(self.feature_names), "refit_count": self.refit_count,
                     "ensemble": list(self.ensemble_models.keys()),
                     "regime_models": list(self.regime_models.keys()),
-                    "kronos_features": any(f in self.feature_names for f in KRONOS_FEATURES),
                     "sha256": file_hash,
                 }, fh, indent=2)
         except OSError as exc:
@@ -2254,22 +2227,6 @@ def train_model(
     y_v = y_a.loc[valid, y_col].values.astype(float)
     y_ret_v = y_a.loc[valid, "y_return"].values
     mask = ~np.isnan(y_v); X_c = X_v[mask]; y_c = y_v[mask]; y_ret_c = y_ret_v[mask]
-    use_kronos_features = bool(cfg.use_kronos and getattr(cfg, "kronos_use_features", True))
-    if cfg.use_kronos and not use_kronos_features:
-        # v4.3.1: gate-only arm (B). Kronos columns are not model inputs.
-        drop_cols = [c for c in KRONOS_FEATURES if c in X_c.columns]
-        if drop_cols:
-            X_c = X_c.drop(columns=drop_cols)
-    if feature_subset:
-        valid_cols = [f for f in feature_subset if f in X_c.columns]
-        X_c = X_c[valid_cols] if valid_cols else X_c
-    if use_kronos_features:
-        # v4.3.1 (H7): fail closed. No silent training without Kronos values.
-        missing_k = [f for f in KRONOS_FEATURES if f not in X_c.columns]
-        if missing_k:
-            return _empty(f"Kronos feature matrix is missing columns: {missing_k}", len(X_c))
-        if X_c[KRONOS_FEATURES].isna().all().all():
-            return _empty("Kronos feature matrix is empty (all Kronos values are NaN)", len(X_c))
     if len(X_c) < cfg.min_train_bars: return _empty(f"Insufficient data: {len(X_c)} bars", len(X_c))
 
     splits = purged_walk_forward_splits(len(X_c), cfg.n_folds, cfg.embargo_bars, cfg.min_train_bars, cfg.min_test_bars)
@@ -2530,7 +2487,7 @@ def train_model(
 def cost_settings(cfg: MLConfig = ML_CFG) -> dict[str, float]:
     """Single source of truth for trading costs (v4.3).
 
-    Used by label generation, the backtest, Kronos evaluation and the
+    Used by label generation and the backtest.
     decision gate. Defaults: 0.1% commission per side + 5 bps slippage
     per side, so the round-trip cost is 0.30%.
     """
@@ -2564,7 +2521,6 @@ def ml_score_to_size_mult(score, cfg=ML_CFG) -> float:
 def apply_ml_filter(
     signals, df, vp, trained_model, cfg=ML_CFG,
     lob_feed=None, multi_tf_data=None, price_data=None,
-    kronos_features=None,
 ) -> tuple[list[dict], Optional[PortfolioRisk]]:
     """v4.0: Returns (enriched_signals, portfolio_risk)."""
     if not signals: return signals, None
@@ -2577,8 +2533,8 @@ def apply_ml_filter(
             continue
 
         feat_dict = engineer_features(df, vp, signal=sig, cfg=cfg,
-                                      lob_feed=lob_feed, multi_tf_data=multi_tf_data,
-                                      kronos_features=kronos_features)
+                                      lob_feed=lob_feed, multi_tf_data=multi_tf_data)
+
 
         # v4.0: Regime-aware prediction
         regime = detect_regime(df)
@@ -2895,14 +2851,13 @@ def run_backtest(
     vp: Optional[dict] = None,
     cfg: MLConfig = ML_CFG,
     initial_capital: float = 10000.0,
-    kronos_df: Optional[pd.DataFrame] = None,
 ) -> BacktestResult:
     """
     v4.3.1: The backtest calls the same ``decide_bar`` function as the Live tab.
 
       - Signals come from generate_vp_signals() on a past-only VP per bar.
       - Each signal goes through decide_bar() with the ML score, ATR% and the
-        Kronos features for that bar. No private backtest rule.
+        No private backtest rule.
       - Entry is at the OPEN of the next bar (live you act after the close).
       - PnL is NET: entry fee + exit fee are in every trade. The entry fee is
         taken from capital at entry and again in the trade record, so
@@ -2912,8 +2867,7 @@ def run_backtest(
       - Walk-forward out-of-fold scores are used when the model has them,
         otherwise in-sample scores (optimistic, shown as a warning in the UI).
     """
-    from decision_engine import decide_bar, kronos_features_enabled, kronos_gate_enabled
-    from kronos_engine import load_calibration
+    from decision_engine import decide_bar
 
     if trained_model is None or not trained_model.is_valid:
         return BacktestResult()
@@ -2925,10 +2879,7 @@ def run_backtest(
     slippage_total = 0.0
     funding_total = 0.0
 
-    X = build_feature_matrix(
-        df, None, cfg,
-        kronos_df=kronos_df if kronos_features_enabled(cfg) else None,
-    )
+    X = build_feature_matrix(df, None, cfg)
     if X.empty:
         return BacktestResult()
 
@@ -2967,22 +2918,6 @@ def run_backtest(
     position = None
     pending = None
     score_map = scores.to_dict()
-    gate_on = kronos_gate_enabled(cfg)
-    calibration = load_calibration() if gate_on else None
-    k_index: dict[Any, dict[str, float]] = {}
-    if gate_on and kronos_df is not None and len(kronos_df) > 0:
-        k_al = kronos_df.reindex(df.index)
-        k_index = k_al.to_dict(orient="index")
-
-    def _kronos_row(ts):
-        row = k_index.get(ts)
-        if not row:
-            return None
-        vals = {str(k): float(v) for k, v in row.items()}
-        if all(not np.isfinite(v) for v in vals.values()):
-            return None
-        return vals
-
     def _close_position(exit_kind: str, fill: float, slip_abs: float, bar_time, bar_idx: int) -> None:
         nonlocal capital, commission_total, slippage_total, position
         pos = position
@@ -3077,8 +3012,7 @@ def run_backtest(
                     # Shared decision rule: identical to the Live tab.
                     dec = decide_bar(
                         best, sc, atr_i / closes[i] * 100.0,
-                        _kronos_row(bar_time) if gate_on else None,
-                        cfg, model_valid=True, calibration=calibration,
+                        cfg, model_valid=True,
                     )
                     if dec.action in ("LONG", "SHORT") and dec.size_factor > 0:
                         pending = {

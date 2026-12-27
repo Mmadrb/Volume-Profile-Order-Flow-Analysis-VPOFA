@@ -29,7 +29,7 @@ from ml_pipeline import (
     ALL_FEATURES, FEATURE_GROUPS, ML_CFG, MLConfig, TrainedModel, DriftReport,
     apply_ml_filter, build_feature_matrix, check_dependencies, compute_rolling_ic,
     engineer_features, generate_labels, monitor_drift,
-    compute_vp, compute_vp_at, generate_vp_signals,
+    compute_vp, compute_vp_at, generate_vp_signals, drop_open_candle,
     aggregate_feature_importance, shap_prune_features, summarize_fold_results,
     shap_explanation, train_model, run_backtest, BacktestResult,
     kelly_fraction, kelly_half, check_signal_correlation,
@@ -44,18 +44,8 @@ from storage import (
     init_db, create_user, list_users, login as verify_login, log_event,
     add_paper_trade, update_paper_trade, list_paper_trades,
     add_training_run, list_training_runs,
-    add_kronos_forecast, list_kronos_forecasts,
 )
 
-# v4.3: Kronos foundation-model forecast + LONG/SHORT/NO-TRADE decision layer
-from kronos_engine import (
-    KronosConfig, KronosForecaster, KRONOS_FEATURES, KRONOS_MODELS,
-    build_kronos_feature_matrix, evaluate_kronos_forecasts,
-    refresh_forecast_evaluations, forecast_to_record,
-    kronos_availability, kronos_model_spec, drop_open_candle, wilson_interval,
-    fit_probability_calibration, save_calibration, load_calibration,
-    MIN_SAMPLES_FOR_PROB, CALIBRATION_MIN_N,
-)
 from decision_engine import (
     build_decisions, send_decision_to_execution, auto_execute_enabled,
     decision_key, decision_metrics,
@@ -615,7 +605,6 @@ def _init_state():
         "lob_feed_symbol": None,
         "incremental_vp":  None,
         "auto_executed":   {},
-        "kronos_X_cache":  None,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -782,7 +771,7 @@ def _generate_signals(df, vp, price, atr):
 
 # ── CHART RENDERERS ───────────────────────────────────────────────────────────
 
-def _render_prob_landscape(df, vp, model, cfg, price, symbol, kronos_features=None):
+def _render_prob_landscape(df, vp, model, cfg, price, symbol):
     st.markdown("#### ML Probability at Key VP Levels")
     if model is None or not model.is_valid:
         st.info("No model.")
@@ -796,7 +785,7 @@ def _render_prob_landscape(df, vp, model, cfg, price, symbol, kronos_features=No
     for h in list(vp.get("hvn", []))[:4]:
         levels.append(("HVN", float(h)))
 
-    base_feat = engineer_features(df, vp, signal=None, cfg=cfg, kronos_features=kronos_features)
+    base_feat = engineer_features(df, vp, signal=None, cfg=cfg)
     poc       = float(vp.get("poc", price))
     vah       = float(vp.get("vah", price))
     val       = float(vp.get("val", price))
@@ -931,77 +920,6 @@ def _send_to_exec_service(trade: dict) -> tuple[bool, str]:
         return False, f"Execution service error: {exc}"
 
 
-# ── KRONOS HELPERS (v4.3) ─────────────────────────────────────────────────────
-
-@st.cache_resource(show_spinner=False)
-def _get_forecaster_cached(model_id, lookback, pred_len, sample_count, temperature, top_p):
-    cfg = KronosConfig(
-        model_id=model_id, lookback=int(lookback), pred_len=int(pred_len),
-        sample_count=int(sample_count), temperature=float(temperature), top_p=float(top_p),
-    )
-    return KronosForecaster(cfg)
-
-
-def _get_forecaster(cfg: MLConfig) -> KronosForecaster:
-    return _get_forecaster_cached(
-        cfg.kronos_model, cfg.kronos_lookback, cfg.kronos_pred_len,
-        cfg.kronos_sample_count, cfg.kronos_temperature, cfg.kronos_top_p,
-    )
-
-
-def _kronos_cache_key(symbol, timeframe, df, cfg: MLConfig):
-    # v4.3.1 (H5): content hash of the lookback OHLCV rows, not only length/time.
-    if df is not None and len(df) > 0:
-        cols = [c for c in ("open", "high", "low", "close", "volume") if c in df.columns]
-        tail = df.tail(int(cfg.kronos_lookback))[cols].to_numpy(dtype=float).round(8)
-        data_hash = hashlib.sha256(tail.tobytes()).hexdigest()
-    else:
-        data_hash = ""
-    return [
-        symbol, timeframe, len(df), str(df.index[-1]) if len(df) else "", data_hash,
-        int(cfg.kronos_pred_len), int(cfg.kronos_lookback),
-        cfg.kronos_model, int(cfg.kronos_sample_count),
-        float(cfg.kronos_temperature), float(cfg.kronos_top_p),
-        bool(cfg.kronos_use_features), bool(cfg.kronos_use_gate),
-    ]
-
-
-def _cached_kronos_matrix(symbol, timeframe, df, cfg: MLConfig):
-    cache = st.session_state.get("kronos_X_cache") or {}
-    if cache.get("key") == _kronos_cache_key(symbol, timeframe, df, cfg):
-        return cache.get("X")
-    return None
-
-
-def _ensure_kronos_matrix(df, symbol, timeframe, cfg: MLConfig, forecaster: KronosForecaster):
-    """Return causal Kronos feature rows for df, building and caching them once."""
-    key = _kronos_cache_key(symbol, timeframe, df, cfg)
-    cache = st.session_state.get("kronos_X_cache") or {}
-    if cache.get("key") == key and cache.get("X") is not None:
-        return cache["X"]
-    prog = st.progress(0.0, text="Kronos historical forecasts: starting…")
-
-    def _cb(done, total):
-        try:
-            prog.progress(
-                min(1.0, done / max(1, total)),
-                text=f"Kronos historical forecasts: {done}/{total} bars (cached after first run)",
-            )
-        except Exception:
-            pass
-
-    Xk = build_kronos_feature_matrix(
-        df, forecaster, symbol=symbol, timeframe=timeframe,
-        pred_len=cfg.kronos_pred_len, progress_cb=_cb,
-    )
-    try:
-        prog.empty()
-    except Exception:
-        pass
-    st.session_state["kronos_X_cache"] = {"key": key, "X": Xk}
-    return Xk
-
-
 # ── AUTH (v4.2) ───────────────────────────────────────────────────────────────
 
 def _login_gate() -> Optional[str]:
@@ -1058,7 +976,6 @@ def _load_user_state(user: str) -> None:
     st.session_state["paper_trades"] = list_paper_trades(user)
     st.session_state["training_log"] = list_training_runs(user)
     st.session_state["auto_executed"] = {}
-    st.session_state["kronos_X_cache"] = None
     st.session_state["state_user"]   = user
 
 
@@ -1137,12 +1054,12 @@ def main():
         commission_bps = st.slider(
             "Commission per side (bps)", 0, 50,
             int(round(ML_CFG.backtest_commission * 10000)), 1,
-            help="v4.3: Shared by labels, backtest, Kronos evaluation and the decision gate.",
+            help="Shared by labels and backtest cost assumptions.",
         )
         cost_slip_bps = st.slider(
             "Slippage per side (bps)", 0, 50,
             int(ML_CFG.backtest_slippage_bps), 1,
-            help="v4.3: Shared by labels, backtest, Kronos evaluation and the decision gate.",
+            help="Shared by labels and backtest cost assumptions.",
         )
         use_smoothed_atr = st.checkbox(
             "Smoothed ATR (10-period)", value=True,
@@ -1170,55 +1087,6 @@ def main():
             help="v4.0: Incremental refit on drift",
         )
 
-        # v4.3: Kronos foundation-model forecast
-        st.markdown("**Kronos Forecast (v4.3)**")
-        _k_avail, _k_reason = kronos_availability()
-        if not _k_avail:
-            st.caption(f"Kronos unavailable: {_k_reason[:160]}")
-        use_kronos = st.checkbox(
-            "🔮 Enable Kronos forecast", value=False, disabled=not _k_avail,
-            help=("Run Kronos on past bars only. Its forecast becomes ML features "
-                  "and a decision gate (LONG / SHORT / NO-TRADE). Kronos is probabilistic; "
-                  "no profit is claimed."),
-        )
-        kronos_model_id = ML_CFG.kronos_model
-        kronos_lookback = ML_CFG.kronos_lookback
-        kronos_samples = ML_CFG.kronos_sample_count
-        kronos_require = ML_CFG.kronos_required
-        kronos_use_features = ML_CFG.kronos_use_features
-        kronos_use_gate = ML_CFG.kronos_use_gate
-        if use_kronos:
-            kronos_model_id = st.selectbox(
-                "Kronos model", list(KRONOS_MODELS.keys()), index=0,
-                format_func=lambda m: (
-                    f"{m.split('/')[-1]} ({KRONOS_MODELS[m]['params']}, ctx {KRONOS_MODELS[m]['max_context']})"
-                ),
-            )
-            _k_spec = kronos_model_spec(kronos_model_id)
-            _k_max_ctx = int(_k_spec["max_context"])
-            kronos_lookback = st.slider(
-                "Kronos lookback (bars)", 64, _k_max_ctx,
-                min(400, _k_max_ctx), 32,
-                help="Bars given to Kronos. Only past bars are used.",
-            )
-            kronos_samples = st.selectbox(
-                "Kronos sampled paths", [8, 16, 32], index=0,
-                format_func=lambda n: f"{n} paths (~{0.7 * n:.1f} s per bar on 2 CPU cores)",
-                help=("v4.3.1: fewer than 8 paths give no usable direction share. "
-                      "8+ paths are slower but the path share means something."),
-            )
-            kronos_use_features = st.checkbox(
-                "Use Kronos forecast as ML features", value=True,
-                help="Arm C/D: add the 12 Kronos columns to the LightGBM matrix.",
-            )
-            kronos_use_gate = st.checkbox(
-                "Use Kronos gate in decisions", value=True,
-                help="Arm B/D: apply the Kronos gate in the shared decision rule.",
-            )
-            kronos_require = st.checkbox(
-                "Require Kronos agreement", value=True,
-                help="When on, a missing forecast blocks trading (NO_TRADE).",
-            )
         _auto_ok = auto_execute_enabled()
         st.error(
             "Auto-execute is TESTNET/PAPER ONLY. It has no live-money mode. "
@@ -1286,14 +1154,6 @@ def main():
             use_regime_models=use_regime_models,
             use_online_learning=use_online_learning,
             use_real_lob=use_real_lob,
-            use_kronos=use_kronos,
-            kronos_use_features=kronos_use_features,
-            kronos_use_gate=kronos_use_gate,
-            kronos_model=kronos_model_id,
-            kronos_lookback=kronos_lookback,
-            kronos_pred_len=max(1, int(label_horizon)),
-            kronos_sample_count=kronos_samples,
-            kronos_required=kronos_require,
         )
 
         # v4.1: Never reuse a model trained for another symbol/timeframe
@@ -1375,7 +1235,7 @@ def main():
             if _open_dropped:
                 st.warning(
                     "The last candle is still open. It is dropped: the dashboard "
-                    "and Kronos use the last closed candle only."
+                    "and use the last closed candle only."
                 )
             vp     = _compute_vp(df, max_bars=ml_cfg.vp_window_bars)
         except Exception as exc:
@@ -1404,34 +1264,6 @@ def main():
     if df.empty or not vp:
         st.error("Insufficient data.")
         return
-
-    # ── KRONOS FORECAST (v4.3) — past bars only, cached per bar ────────────
-    kronos_fc         = None
-    kronos_err        = ""
-    kronos_forecaster = None
-    if use_kronos:
-        try:
-            kronos_forecaster = _get_forecaster(ml_cfg)
-            if kronos_forecaster.available:
-                with st.spinner("Running Kronos forecast…"):
-                    kronos_fc = kronos_forecaster.forecast(
-                        df, symbol=symbol, timeframe=timeframe,
-                        pred_len=ml_cfg.kronos_pred_len,
-                    )
-            else:
-                kronos_err = kronos_forecaster.unavailable_reason()
-        except Exception as exc:
-            kronos_err = str(exc)
-            log.warning("Kronos forecast failed: %s", exc)
-    kronos_features = kronos_fc.features if kronos_fc is not None else None
-    if kronos_fc is not None:
-        try:
-            add_kronos_forecast(forecast_to_record(kronos_fc, symbol, timeframe))
-            refresh_forecast_evaluations(df, symbol, timeframe)
-        except Exception as exc:
-            log.debug("Kronos forecast record failed: %s", exc)
-    elif use_kronos and kronos_err:
-        st.warning(f"Kronos forecast unavailable: {kronos_err}")
 
     cur     = df.iloc[-1]
     price   = float(cur["close"])
@@ -1472,7 +1304,6 @@ def main():
 
     raw_feat         = engineer_features(
         df, vp, signal=None, cfg=ml_cfg, lob_feed=lob_feed,
-        kronos_features=kronos_features,
     )
     current_features = raw_feat if isinstance(raw_feat, dict) else {}
     st.session_state["last_features"] = current_features
@@ -1512,7 +1343,7 @@ def main():
     tabs = st.tabs([
         "🎯 Live", "🔬 Features", "🏋️ Training",
         "📊 Evaluation", "🌟 Importance", "🚦 Monitor",
-        "📝 Paper", "📉 Backtest", "📚 Log", "🔮 Kronos",
+        "📝 Paper", "📉 Backtest", "📚 Log",
     ])
 
     # ── TAB 1: LIVE SIGNALS ───────────────────────────────────────────────
@@ -1537,44 +1368,9 @@ def main():
         price_data = {symbol: df["close"]}
         decisions = build_decisions(
             raw_signals, df, vp, tab_model, ml_cfg,
-            kronos_forecast=kronos_fc, symbol=symbol, timeframe=timeframe,
+            symbol=symbol, timeframe=timeframe,
             lob_feed=lob_feed, price_data=price_data,
         )
-
-        if use_kronos and kronos_fc is not None:
-            _kf = kronos_fc.features
-            _rets = kronos_fc.sample_returns_pct or []
-            _npaths = len(_rets)
-            _nup = sum(1 for r in _rets if r > 0)
-            _up = float(_kf.get("kronos_up_prob", float("nan")))
-            if np.isfinite(_up) and _npaths >= MIN_SAMPLES_FOR_PROB:
-                _lo, _hi = wilson_interval(_nup, _npaths)
-                _share_txt = f"{_up:.0%}"
-                _share_delta = f"95% CI {_lo:.0%}–{_hi:.0%} (n={_npaths})"
-            else:
-                _share_txt = "N/A"
-                _share_delta = f"needs {MIN_SAMPLES_FOR_PROB}+ paths"
-            _k1, _k2, _k3, _k4, _k5 = st.columns(5)
-            _k1.metric("Kronos exp. return", f"{float(_kf.get('kronos_exp_ret_pct', float('nan'))):+.2f}%",
-                       f"{ml_cfg.kronos_pred_len} bars")
-            _k2.metric("Up path share", _share_txt, _share_delta,
-                       help="Share of sampled paths with a positive horizon return. Not a calibrated probability.")
-            _k3.metric("Forecast width", f"{float(_kf.get('kronos_uncertainty_pct', float('nan'))):.2f}%",
-                       help="Path width (max of path volatility and path dispersion), not an error bar.")
-            _k4.metric("Edge", f"{float(_kf.get('kronos_edge', float('nan'))):+.2f}")
-            _k5.metric("Forecast range", f"{float(_kf.get('kronos_range_pct', float('nan'))):.2f}%")
-            _cal = load_calibration()
-            _cal_txt = (
-                f"Calibration map v{_cal.get('version')} (n={_cal.get('n')}) is applied in the gate."
-                if _cal else
-                f"No calibration map yet: the path share is NOT a calibrated probability. "
-                f"A map is fitted after {CALIBRATION_MIN_N}+ evaluated forecasts."
-            )
-            st.caption(
-                f"Kronos {kronos_fc.model.split('/')[-1]} forecast ({'cached' if kronos_fc.from_cache else 'new'}, "
-                f"as of {pd.Timestamp(kronos_fc.asof)}, {_npaths} sampled paths). {_cal_txt} "
-                f"Probabilistic forecast — not a promise of future prices."
-            )
 
         if decisions and decisions[0].get("portfolio_risk_breached"):
             st.warning(
@@ -1636,17 +1432,6 @@ def main():
                         f"TP {_fmt_price(float(d['tp1']), symbol)} | "
                         f"R:R {float(d.get('rr') or 0):.1f}× | "
                         f"ML {ml_s:.0%} | Size {ml_sz:.0%}"
-                    )
-                kd = d.get("kronos") or {}
-                if kd.get("available"):
-                    _kd_up_raw = kd.get("up_prob")
-                    _kd_up_txt = "N/A" if _kd_up_raw is None else format(float(_kd_up_raw), ".0%")
-                    lines += (
-                        f"<br><span style='font-size:.82rem'>Kronos: "
-                        f"exp {float(kd.get('exp_ret_pct') or 0):+.2f}% | "
-                        f"share {_kd_up_txt} | "
-                        f"width {float(kd.get('uncertainty_pct') or 0):.2f}% | "
-                        f"edge {float(kd.get('edge') or 0):+.2f}</span>"
                     )
                 sr_html = (
                     f"<br><span style='font-size:.82rem;color:#475569'>{reasons_html}</span>"
@@ -1716,16 +1501,14 @@ def main():
                     hide_index=True, use_container_width=True,
                 )
 
-        _render_prob_landscape(df, vp, tab_model, ml_cfg, price, symbol,
-                               kronos_features=kronos_features)
+        _render_prob_landscape(df, vp, tab_model, ml_cfg, price, symbol)
 
     # ── TAB 2: FEATURES ───────────────────────────────────────────────────
     with tabs[1]:
         st.markdown("### Feature Engineering — Current Bar")
         st.markdown("#### Feature group coverage (available / missing / constant)")
-        _rep_km = _cached_kronos_matrix(symbol, timeframe, df, ml_cfg) if use_kronos else None
         try:
-            _X_rep = build_feature_matrix(df, None, ml_cfg, kronos_df=_rep_km)
+            _X_rep = build_feature_matrix(df, None, ml_cfg)
             _rep = feature_group_report(_X_rep)
             if _rep:
                 st.dataframe(pd.DataFrame(_rep), hide_index=True, use_container_width=True)
@@ -1791,28 +1574,8 @@ def main():
                 st.error(f"Missing: {missing}")
                 st.stop()
 
-            kronos_X_train = None
-            if use_kronos and kronos_use_features:
-                if kronos_forecaster is None or not kronos_forecaster.available:
-                    st.error("Kronos is enabled but not available. Disable it or fix the engine.")
-                    st.stop()
-                with st.spinner("Building Kronos forecast features (cached, may take minutes)…"):
-                    kronos_X_train = _ensure_kronos_matrix(
-                        df, symbol, timeframe, ml_cfg, kronos_forecaster,
-                    )
-                _missing_k = [c for c in KRONOS_FEATURES if c not in kronos_X_train.columns]
-                if (kronos_X_train.empty or _missing_k
-                        or kronos_X_train[KRONOS_FEATURES].isna().all().all()):
-                    # v4.3.1 (H7): fail closed. No silent training without Kronos data.
-                    st.error(
-                        "Kronos feature matrix is empty or incomplete. "
-                        "Training stopped (fail closed). Fix the Kronos engine or disable Kronos features."
-                    )
-                    st.stop()
-            elif use_kronos:
-                st.caption("Kronos gate-only mode (arm B): training does not use Kronos columns.")
             with st.spinner("Building feature matrix…"):
-                X = build_feature_matrix(df, vp, ml_cfg, kronos_df=kronos_X_train)
+                X = build_feature_matrix(df, vp, ml_cfg)
             if X.empty:
                 st.error("Empty matrix.")
                 st.stop()
@@ -1840,14 +1603,6 @@ def main():
                 use_autoencoder=use_autoencoder,
                                 use_regime_models=use_regime_models,
                 use_online_learning=use_online_learning,
-                use_kronos=use_kronos,
-                kronos_use_features=kronos_use_features,
-                kronos_use_gate=kronos_use_gate,
-                kronos_model=ml_cfg.kronos_model,
-                kronos_lookback=ml_cfg.kronos_lookback,
-                kronos_pred_len=ml_cfg.kronos_pred_len,
-                kronos_sample_count=ml_cfg.kronos_sample_count,
-                kronos_required=ml_cfg.kronos_required,
             )
 
             with st.spinner("Generating labels…"):
@@ -1956,12 +1711,11 @@ def main():
         st.markdown("### Deployment Monitor")
         mon_model = st.session_state["trained_model"]
         X_samp    = st.session_state.get("X_train_sample")
-        mon_kronos = _cached_kronos_matrix(symbol, timeframe, df, ml_cfg) if use_kronos else None
         if mon_model and mon_model.is_valid and X_samp is not None:
             if st.button("🔍 Run Full Drift Check"):
                 with st.spinner("Computing…"):
                     # v4.1: Build on full history (rolling VP), then keep recent bars.
-                    X_full    = build_feature_matrix(df, None, ml_cfg, kronos_df=mon_kronos)
+                    X_full    = build_feature_matrix(df, None, ml_cfg)
                     y_full    = generate_labels(df, ml_cfg)
                     X_rec     = X_full.tail(200)
                     y_rec_all = y_full.reindex(X_rec.index)
@@ -2013,7 +1767,7 @@ def main():
                 if dr.recommended_refit and mon_model.is_valid:
                     if st.button("⚡ Run Incremental Refit Now"):
                         with st.spinner("Incremental refit…"):
-                            X_all_b = build_feature_matrix(df, None, ml_cfg, kronos_df=mon_kronos)
+                            X_all_b = build_feature_matrix(df, None, ml_cfg)
                             y_all_b = generate_labels(df, ml_cfg)
                             X_new = X_all_b.tail(100)
                             y_new = (
@@ -2024,7 +1778,7 @@ def main():
                             st.success("Incremental refit complete!")
 
                 with st.spinner("Computing Rolling IC…"):
-                    X_ic       = build_feature_matrix(df, None, ml_cfg, kronos_df=mon_kronos).tail(300)
+                    X_ic       = build_feature_matrix(df, None, ml_cfg).tail(300)
                     y_ic       = generate_labels(df, ml_cfg)["y_return"].dropna()
                     rolling_ic = compute_rolling_ic(mon_model, X_ic, y_ic)
 
@@ -2143,13 +1897,8 @@ def main():
                 "Entry is at the next bar open. The ML score filters signals."
             )
             if st.button("▶ Run Backtest", type="primary"):
-                bt_kronos = None
-                if use_kronos and kronos_forecaster is not None and kronos_forecaster.available:
-                    bt_kronos = _ensure_kronos_matrix(
-                        df, symbol, timeframe, ml_cfg, kronos_forecaster,
-                    )
                 with st.spinner("Running backtest…"):
-                    result = run_backtest(df, bt_model, vp, ml_cfg, kronos_df=bt_kronos)
+                    result = run_backtest(df, bt_model, vp, ml_cfg)
                 if result.total_trades > 0:
                     b1, b2, b3, b4, b5 = st.columns(5)
                     b1.metric("Total Trades", result.total_trades)
@@ -2209,158 +1958,6 @@ def main():
         from ml_pipeline import _get_version_info
         vi = _get_version_info()
         st.json(vi)
-
-    # ── TAB 10: KRONOS MONITOR ────────────────────────────────────────────
-    with tabs[9]:
-        st.markdown("### Kronos Forecast Monitor (v4.3)")
-        _k_avail, _k_reason = kronos_availability()
-        st.markdown(
-            f"**Engine:** {'available' if _k_avail else 'unavailable — ' + _k_reason} "
-            f"| **Enabled:** {'yes' if use_kronos else 'no'}"
-        )
-        st.caption(
-            "Kronos forecasts are probabilistic. No profit is claimed. "
-            "Evaluation compares each stored forecast with the realized outcome after its horizon."
-        )
-        if kronos_fc is None:
-            st.info("Enable Kronos forecast in the sidebar to see the current forecast.")
-        else:
-            kf = kronos_fc.features
-            k1, k2, k3, k4, k5, k6 = st.columns(6)
-            k1.metric("Expected return", f"{float(kf.get('kronos_exp_ret_pct', float('nan'))):+.2f}%")
-            k2.metric("Up probability", f"{float(kf.get('kronos_up_prob', float('nan'))):.0%}")
-            k3.metric("Uncertainty", f"{float(kf.get('kronos_uncertainty_pct', float('nan'))):.2f}%")
-            k4.metric("Edge", f"{float(kf.get('kronos_edge', float('nan'))):+.2f}")
-            k5.metric("Expected high", f"{float(kf.get('kronos_exp_high_pct', float('nan'))):+.2f}%")
-            k6.metric("Expected low", f"{float(kf.get('kronos_exp_low_pct', float('nan'))):+.2f}%")
-            path_df = kronos_fc.mean_path.copy()
-            path_df.index.name = "timestamp"
-            st.markdown("#### Mean forecast path")
-            st.dataframe(path_df.round(6), use_container_width=True)
-            hist = df["close"].tail(150)
-            fig_k = go.Figure()
-            fig_k.add_trace(go.Scatter(
-                x=hist.index, y=hist.values, mode="lines",
-                name="History", line=dict(color="#334155"),
-            ))
-            if len(path_df):
-                fig_k.add_trace(go.Scatter(
-                    x=path_df.index, y=path_df["close"], mode="lines",
-                    name="Kronos mean", line=dict(color="#7c3aed", dash="dash"),
-                ))
-                fig_k.add_trace(go.Scatter(
-                    x=path_df.index, y=path_df["high"], mode="lines",
-                    name="Kronos high", line=dict(color="#a78bfa", width=1),
-                ))
-                fig_k.add_trace(go.Scatter(
-                    x=path_df.index, y=path_df["low"], mode="lines",
-                    name="Kronos low", line=dict(color="#a78bfa", width=1),
-                ))
-            fig_k.update_layout(**PLOTLY_LAYOUT, height=360, title="Kronos forecast vs history")
-            st.plotly_chart(fig_k, use_container_width=True, key="kronos_chart")
-
-        try:
-            krows = list_kronos_forecasts(symbol, timeframe, limit=1000)
-        except Exception as exc:
-            krows = []
-            st.warning(f"Could not read stored Kronos forecasts: {exc}")
-        _rt_cost = round_trip_cost_pct(ml_cfg)
-        # v4.3.1 (H6): score one settings key at a time. Never mix settings.
-        _groups: dict[str, list[dict]] = {}
-        for _r in krows:
-            _groups.setdefault(str(_r.get("settings_key", "")), []).append(_r)
-        if not _groups:
-            st.info("No stored Kronos forecasts yet for this symbol and timeframe.")
-        else:
-            if len(_groups) > 1:
-                st.caption(
-                    f"Stored forecasts come from {len(_groups)} settings keys. "
-                    "Scores are shown per settings key and are not mixed."
-                )
-            _evals: dict[str, dict] = {}
-            for _skey, _grows in _groups.items():
-                _ev = evaluate_kronos_forecasts(
-                    _grows, round_trip_cost_pct=_rt_cost,
-                    min_abs_expected_pct=max(0.05, _rt_cost),
-                    min_edge=ml_cfg.kronos_min_edge,
-                    max_uncertainty_pct=ml_cfg.kronos_max_uncertainty_pct,
-                )
-                _evals[_skey] = _ev
-                if len(_groups) > 1:
-                    st.markdown(f"**Settings:** `{_skey}` ({len(_grows)} stored)")
-                st.markdown("#### 1) Forecast accuracy")
-                st.caption("Does Kronos forecast direction and size well? This is not strategy profit.")
-                e1, e2, e3, e4 = st.columns(4)
-                e1.metric("Forecasts", _ev["n_evaluated"], f"{_ev['n_forecasts']} stored")
-                e2.metric("Directional hit", "N/A" if _ev["directional_hit_rate"] is None else f"{_ev['directional_hit_rate']:.1%}")
-                e3.metric("IC (Spearman)", "N/A" if _ev["ic_spearman"] is None else f"{_ev['ic_spearman']:+.3f}")
-                e4.metric("MAE", "N/A" if _ev["mae_pct"] is None else f"{_ev['mae_pct']:.2f}%")
-
-                st.markdown("#### 1b) Direction share quality (path share)")
-                st.caption(
-                    "Brier score and log loss of the path share against realized direction. "
-                    + ("Reliable sample (n >= 200)." if _ev["reliable"] else "n < 200 — not reliable.")
-                )
-                q1, q2, q3 = st.columns(3)
-                q1.metric("Scored shares", _ev["n_calibration"])
-                q2.metric("Brier score", "N/A" if _ev["brier_score"] is None else f"{_ev['brier_score']:.4f}")
-                q3.metric("Log loss", "N/A" if _ev["log_loss"] is None else f"{_ev['log_loss']:.4f}")
-                if _ev["reliability"]:
-                    st.dataframe(pd.DataFrame(_ev["reliability"]), hide_index=True, use_container_width=True)
-
-                st.markdown("#### 2) Forecast rule check — no size, no SL/TP, not account profit")
-                st.caption(
-                    f"Each scored forecast is traded in its forecast direction and charged the "
-                    f"{_ev['round_trip_cost_pct']:.2f}% round-trip cost. Scored = |expected return| >= "
-                    f"{_ev['min_abs_expected_pct']:.2f}%. Gated = the decision-rule filters pass "
-                    f"(move floor, path share, edge, width). This is a forecast rule check only: "
-                    f"no position size, no stop-loss, no take-profit, and it is NOT account profit. "
-                    f"Small samples are noise."
-                )
-                g1, g2, g3, g4 = st.columns(4)
-                g1.metric("Scored / gated", f"{_ev['n_scored']} / {_ev['gate_n']}")
-                g2.metric("All: after cost / forecast", "N/A" if _ev["after_cost_mean_pct"] is None else f"{_ev['after_cost_mean_pct']:+.3f}%")
-                g3.metric("All: after cost hit", "N/A" if _ev["after_cost_hit_rate"] is None else f"{_ev['after_cost_hit_rate']:.1%}")
-                g4.metric("Gated: after cost / forecast", "N/A" if _ev["gate_after_cost_mean_pct"] is None else f"{_ev['gate_after_cost_mean_pct']:+.3f}%")
-
-            if len(_groups) > 1:
-                st.markdown("#### Per-settings summary")
-                st.dataframe(pd.DataFrame([
-                    {"settings_key": _sk, "n": _ev["n_evaluated"], "gate_n": _ev["gate_n"],
-                     "gate_after_cost_mean_pct": _ev["gate_after_cost_mean_pct"],
-                     "brier": _ev["brier_score"], "log_loss": _ev["log_loss"]}
-                    for _sk, _ev in _evals.items()
-                ]), hide_index=True, use_container_width=True)
-
-            # v4.3.1 (2.3): calibration map from 200+ evaluated forecasts only.
-            pooled = evaluate_kronos_forecasts(krows, round_trip_cost_pct=_rt_cost)
-            _cal_cur = load_calibration()
-            st.markdown("#### Probability calibration")
-            st.caption(
-                (f"Active map: version {_cal_cur['version']}, n={_cal_cur['n']}, "
-                 f"fitted {_cal_cur['created_at']}. The gate uses the calibrated probability "
-                 "instead of the raw path share.")
-                if _cal_cur else
-                (f"No calibration map. It needs {CALIBRATION_MIN_N}+ evaluated forecasts with a "
-                 f"path share (pooled now: {pooled['n_calibration']}).")
-            )
-            if pooled["n_calibration"] >= CALIBRATION_MIN_N and st.button("Fit calibration map (Platt)"):
-                _new_cal = fit_probability_calibration(krows)
-                if _new_cal:
-                    save_calibration(_new_cal)
-                    st.success(f"Calibration map v{_new_cal['version']} saved (n={_new_cal['n']}).")
-                else:
-                    st.warning("Calibration fit returned nothing (need both outcome classes).")
-
-        if krows:
-            kdf = pd.DataFrame(krows)
-            show_cols = [
-                c for c in ("asof", "pred_len", "model", "revision", "lookback", "samples",
-                            "expected_ret_pct", "up_prob", "uncertainty_pct", "edge",
-                            "realized_ret_pct", "settings_key") if c in kdf.columns
-            ]
-            st.dataframe(kdf[show_cols].head(200), hide_index=True, use_container_width=True)
-
 
 if __name__ == "__main__":
     main()

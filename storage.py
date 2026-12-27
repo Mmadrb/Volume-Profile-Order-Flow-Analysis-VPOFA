@@ -94,34 +94,19 @@ CREATE TABLE IF NOT EXISTS audit_log (
     action    TEXT NOT NULL,
     detail    TEXT
 );
-CREATE TABLE IF NOT EXISTS kronos_forecasts (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    created_at       TEXT NOT NULL,
-    symbol           TEXT NOT NULL,
-    tf               TEXT NOT NULL,
-    asof             TEXT NOT NULL,
-    pred_len         INTEGER NOT NULL,
-    model            TEXT NOT NULL DEFAULT '',
-    revision         TEXT NOT NULL DEFAULT '',
-    lookback         INTEGER NOT NULL DEFAULT 0,
-    samples          INTEGER NOT NULL DEFAULT 0,
-    temperature      REAL NOT NULL DEFAULT 0,
-    top_p            REAL NOT NULL DEFAULT 0,
-    expected_ret_pct REAL,
-    up_prob          REAL,
-    uncertainty_pct  REAL,
-    edge             REAL,
-    features_json    TEXT,
-    realized_ret_pct REAL,
-    realized_at      TEXT,
-    UNIQUE(symbol, tf, asof, pred_len, model, revision, lookback, samples, temperature, top_p)
-);
 """
 
 
 def init_db() -> None:
+    """Create current tables and remove only the obsolete legacy forecast table.
+
+    The migration is intentionally narrow: unrelated user, trade, training, and
+    audit data are preserved. SQLite's DROP TABLE is transactional in this
+    context and is idempotent for already-clean databases.
+    """
     with get_conn() as conn:
         conn.executescript(_SCHEMA)
+        conn.execute("DROP TABLE IF EXISTS kronos_forecasts")
 
 
 # ── PASSWORDS / USERS ────────────────────────────────────────────────────────
@@ -298,164 +283,3 @@ def list_training_runs(username: str) -> list[dict[str, Any]]:
             (username,),
         ).fetchall()
     return [dict(r) for r in rows]
-
-
-# ── KRONOS FORECASTS (v4.3, key extended in v4.3.1) ───────────────────────────
-
-# v4.3.1: settings that change a forecast are part of the unique key, so a
-# forecast with other lookback / samples / temperature / top_p / revision is
-# stored as a separate row instead of being silently ignored.
-KRONOS_SETTINGS_COLS = ("model", "revision", "lookback", "samples", "temperature", "top_p")
-
-_KRONOS_COLS = (
-    "created_at", "symbol", "tf", "asof", "pred_len", "model",
-    "revision", "lookback", "samples", "temperature", "top_p",
-    "expected_ret_pct", "up_prob", "uncertainty_pct", "edge", "features_json",
-)
-
-
-def kronos_settings_key(record: dict[str, Any]) -> str:
-    """Stable text key for one forecast settings combination."""
-    def _f(v: Any) -> str:
-        try:
-            return f"{float(v):g}"
-        except (TypeError, ValueError):
-            return ""
-    return "|".join([
-        str(record.get("model") or ""),
-        str(record.get("revision") or ""),
-        str(int(record.get("lookback") or 0)),
-        str(int(record.get("samples") or 0)),
-        _f(record.get("temperature") or 0),
-        _f(record.get("top_p") or 0),
-    ])
-
-
-def _create_kronos_table(conn: sqlite3.Connection, name: str = "kronos_forecasts") -> None:
-    conn.execute(
-        f"CREATE TABLE IF NOT EXISTS {name} ("
-        "id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, "
-        "symbol TEXT NOT NULL, tf TEXT NOT NULL, asof TEXT NOT NULL, "
-        "pred_len INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '', "
-        "revision TEXT NOT NULL DEFAULT '', lookback INTEGER NOT NULL DEFAULT 0, "
-        "samples INTEGER NOT NULL DEFAULT 0, temperature REAL NOT NULL DEFAULT 0, "
-        "top_p REAL NOT NULL DEFAULT 0, "
-        "expected_ret_pct REAL, up_prob REAL, uncertainty_pct REAL, edge REAL, "
-        "features_json TEXT, realized_ret_pct REAL, realized_at TEXT, "
-        "UNIQUE(symbol, tf, asof, pred_len, model, revision, lookback, samples, temperature, top_p))"
-    )
-
-
-def _ensure_kronos_table(conn: sqlite3.Connection) -> None:
-    """Create the table, or rebuild an old table (v4.3 key) with the new columns."""
-    row = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name='kronos_forecasts'"
-    ).fetchone()
-    if row is None:
-        _create_kronos_table(conn)
-        return
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(kronos_forecasts)").fetchall()}
-    if set(KRONOS_SETTINGS_COLS).issubset(cols):
-        return
-    # Migration: new table, copy old rows with defaults, drop old, rename.
-    old_cols = [
-        "id", "created_at", "symbol", "tf", "asof", "pred_len", "model",
-        "expected_ret_pct", "up_prob", "uncertainty_pct", "edge", "features_json",
-        "realized_ret_pct", "realized_at",
-    ]
-    conn.execute("DROP TABLE IF EXISTS kronos_forecasts_v431")
-    _create_kronos_table(conn, "kronos_forecasts_v431")
-    have = [c for c in old_cols if c in cols]
-    select = []
-    for c in have:
-        if c == "model":
-            select.append("COALESCE(model, '') AS model")
-        else:
-            select.append(c)
-    conn.execute(
-        f"INSERT INTO kronos_forecasts_v431 ({', '.join(have)}) SELECT {', '.join(select)} "
-        "FROM kronos_forecasts"
-    )
-    conn.execute("DROP TABLE kronos_forecasts")
-    conn.execute("ALTER TABLE kronos_forecasts_v431 RENAME TO kronos_forecasts")
-
-
-def add_kronos_forecast(record: dict[str, Any]) -> int:
-    """Store one forecast. A duplicate with the same full key is ignored."""
-    values = [record.get(c) for c in _KRONOS_COLS]
-    if values[0] is None:
-        values[0] = _now()
-    if values[5] is None:
-        values[5] = ""
-    for i, default in ((6, ""), (7, 0), (8, 0), (9, 0.0), (10, 0.0)):
-        if values[i] is None:
-            values[i] = default
-    with get_conn() as conn:
-        _ensure_kronos_table(conn)
-        conn.execute(
-            f"INSERT OR IGNORE INTO kronos_forecasts ({', '.join(_KRONOS_COLS)}) "
-            f"VALUES ({', '.join('?' for _ in _KRONOS_COLS)})",
-            values,
-        )
-        row = conn.execute(
-            "SELECT id FROM kronos_forecasts WHERE symbol = ? AND tf = ? "
-            "AND asof = ? AND pred_len = ? AND model = ? AND revision = ? "
-            "AND lookback = ? AND samples = ? AND temperature = ? AND top_p = ?",
-            (record.get("symbol"), record.get("tf"), record.get("asof"),
-             record.get("pred_len"), values[5], values[6], int(values[7]),
-             int(values[8]), float(values[9]), float(values[10])),
-        ).fetchone()
-    return int(row["id"]) if row else 0
-
-
-def update_kronos_realized(forecast_id: int, realized_ret_pct: float) -> None:
-    with get_conn() as conn:
-        _ensure_kronos_table(conn)
-        conn.execute(
-            "UPDATE kronos_forecasts SET realized_ret_pct = ?, realized_at = ? "
-            "WHERE id = ?",
-            (float(realized_ret_pct), _now(), int(forecast_id)),
-        )
-
-
-def list_kronos_forecasts(
-    symbol: Optional[str] = None,
-    tf: Optional[str] = None,
-    limit: int = 1000,
-    only_unevaluated: bool = False,
-    settings: Optional[dict[str, Any]] = None,
-) -> list[dict[str, Any]]:
-    """List forecasts. ``settings`` limits rows to one settings combination.
-
-    Every row carries ``settings_key`` (see ``kronos_settings_key``) so that
-    scores from different settings are never mixed.
-    """
-    clauses: list[str] = []
-    params: list[Any] = []
-    if symbol:
-        clauses.append("symbol = ?")
-        params.append(symbol)
-    if tf:
-        clauses.append("tf = ?")
-        params.append(tf)
-    if only_unevaluated:
-        clauses.append("realized_ret_pct IS NULL")
-    if settings:
-        for col in KRONOS_SETTINGS_COLS:
-            if col in settings and settings[col] is not None:
-                clauses.append(f"{col} = ?")
-                params.append(settings[col])
-    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-    params.append(int(limit))
-    with get_conn() as conn:
-        _ensure_kronos_table(conn)
-        rows = conn.execute(
-            f"SELECT * FROM kronos_forecasts{where} ORDER BY id DESC LIMIT ?",
-            params,
-        ).fetchall()
-    out = []
-    for r in rows:
-        d = dict(r)
-        d["settings_key"] = kronos_settings_key(d)
-        out.append(d)
-    return out

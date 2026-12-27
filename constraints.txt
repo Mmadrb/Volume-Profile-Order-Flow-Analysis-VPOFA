@@ -21,8 +21,6 @@ ccxt==4.5.99
 requests==2.34.2
 pytest==9.2.0
 
-# Optional Kronos stack (vendor/kronos, CPU)
+
 torch==2.16.0
-einops==0.8.1
-safetensors==0.6.2
 tqdm==4.70.2
