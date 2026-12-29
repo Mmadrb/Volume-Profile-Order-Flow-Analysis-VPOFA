@@ -1,4 +1,6 @@
-# VPOFA v4.4 — Market Regime Intelligence & Research Platform
+# VPOFA v4.6 — Market Regime Intelligence & Research Platform
+
+## About
 
 VPOFA is an evidence-driven trading research platform. It detects the
 current market regime from trailing data, gives that regime permission to
