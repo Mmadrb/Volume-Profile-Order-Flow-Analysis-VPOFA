@@ -1,0 +1,14 @@
+# VPOFA Learning Job timer: one run per week, Sunday 02:00 UTC.
+# Data collection is continuous (Trading Runner); training is on a fixed
+# schedule so that models stay stable and are not refit on every bar.
+[Unit]
+Description=VPOFA weekly learning job
+
+[Timer]
+OnCalendar=Sun *-*-* 02:00:00 UTC
+Persistent=true
+RandomizedDelaySec=300
+Unit=vpofa-learning.service
+
+[Install]
+WantedBy=timers.target

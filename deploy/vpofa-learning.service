@@ -1,0 +1,17 @@
+# VPOFA Learning Job (one run = train a challenger, evaluate it, apply gates).
+# Install: see deploy/README.md. This unit never promotes a model and never trades.
+[Unit]
+Description=VPOFA learning job (train and evaluate a regime challenger)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Change these two paths to your install folder and user.
+WorkingDirectory=/opt/vpofa
+User=vpofa
+ExecStart=/opt/vpofa/.venv/bin/python "/opt/vpofa/VPOFA v4.0/learning_jobs.py" run --source auto
+# The job only writes learning_runs and, if all gates pass, an approval request.
+# It never changes the champion model. Live trading is not touched.
+Nice=10
+TimeoutStartSec=3600

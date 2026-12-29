@@ -28,6 +28,11 @@ Safety rules:
     position is closed at once and the kill switch is set.
   - Paper fills use reference price +/- VPOFA_EXEC_SLIPPAGE_BPS (default 5).
     Risk and size checks use the estimated fill, not the requested price.
+  - Paper /mark closes a trade in the local database when a bar high/low
+    touches stop or target. Testnet /mark never does this: a testnet trade
+    is closed only after the exchange reports the protective stop or
+    take-profit order as filled, and the exchange fill price is stored.
+    Testnet /close also needs an exchange-confirmed fill.
   - GET/POST /reconcile compares PENDING/OPEN rows with the exchange; it
     runs at service start. GET /metrics gives order, reject, duplicate and
     reconcile counts.
@@ -49,7 +54,8 @@ HTTP API (JSON):
                  client_order_id is a persistent idempotency key: a repeat
                  request with the same key returns the existing trade and
                  does not open a new order (survives restarts).
-  POST /mark     {prices: {"BTC/USDT": 101.2}}   paper mode: checks SL/TP
+  POST /mark     {prices: {"BTC/USDT": 101.2}}   paper: checks SL/TP
+                 testnet: confirms exits from exchange protective orders
   POST /close    {trade_id, price}
   POST /kill     {close_all?: true}
   POST /unlock   header X-Admin-Token
@@ -71,6 +77,8 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
+
+from engine_contracts import ccxt_symbol
 
 log = logging.getLogger("vpofa.execution")
 
@@ -118,6 +126,7 @@ class Config:
         # v4.3.1 (C5): slippage estimate per side for paper fill and sizing buffer.
         self.slippage_bps = _env_float("VPOFA_EXEC_SLIPPAGE_BPS", 5.0)
         self.exchange_name = os.environ.get("VPOFA_EXCHANGE", "binance")
+        self.market_type = (os.environ.get("VPOFA_MARKET_TYPE") or "swap").strip().lower()
         self.api_key = os.environ.get("VPOFA_API_KEY", "")
         self.api_secret = os.environ.get("VPOFA_API_SECRET", "")
         self.testnet_approved = os.environ.get("VPOFA_EXEC_APPROVE_TESTNET", "") == "YES"
@@ -148,6 +157,7 @@ class Config:
             "max_deviation_pct": self.max_deviation_pct,
             "max_orders_per_min": self.max_orders_per_min,
             "symbols": self.symbols,
+            "market_type": self.market_type,
             "fee_pct": self.fee_pct,
             "slippage_bps": self.slippage_bps,
         }
@@ -179,6 +189,7 @@ CREATE TABLE IF NOT EXISTS trades (
     fee             REAL NOT NULL DEFAULT 0,
     source          TEXT,
     client_order_id TEXT,
+    stream          TEXT,
     mode            TEXT NOT NULL,
     fill_qty        REAL,
     exchange_order_id TEXT,
@@ -219,36 +230,39 @@ class Store:
                 )
 
     def _migrate_trades(self, conn: sqlite3.Connection) -> None:
-        """Add v4.3/v4.3.1 columns to old databases. Rebuild when entry is NOT NULL."""
+        """Add v4.3/v4.3.1/v4.5 columns to old databases. Rebuild when entry is NOT NULL."""
         info = conn.execute("PRAGMA table_info(trades)").fetchall()
         cols = {r["name"]: r for r in info}
         new_cols = ("planned_price", "fill_qty", "exchange_order_id", "stop_order_id", "tp_order_id")
         entry_notnull = bool(cols.get("entry") and cols["entry"]["notnull"])
         missing = [c for c in new_cols if c not in cols]
-        if not missing and not entry_notnull and "client_order_id" in cols:
-            return
-        old_cols = [
-            "id", "opened_at", "closed_at", "symbol", "side", "qty", "entry", "stop", "tp",
-            "status", "exit_price", "exit_reason", "pnl", "fee", "source", "client_order_id", "mode",
-        ]
-        conn.execute("DROP TABLE IF EXISTS trades_v431")
-        conn.execute(
-            "CREATE TABLE trades_v431 ("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT, opened_at TEXT NOT NULL, closed_at TEXT, "
-            "symbol TEXT NOT NULL, side TEXT NOT NULL, qty REAL NOT NULL, entry REAL, "
-            "planned_price REAL, stop REAL NOT NULL, tp REAL, "
-            "status TEXT NOT NULL DEFAULT 'PENDING', exit_price REAL, exit_reason TEXT, "
-            "pnl REAL, fee REAL NOT NULL DEFAULT 0, source TEXT, client_order_id TEXT, "
-            "mode TEXT NOT NULL, fill_qty REAL, exchange_order_id TEXT, "
-            "stop_order_id TEXT, tp_order_id TEXT)"
-        )
-        have = [c for c in old_cols if c in cols]
-        if have:
+        if missing or entry_notnull or "client_order_id" not in cols:
+            old_cols = [
+                "id", "opened_at", "closed_at", "symbol", "side", "qty", "entry", "stop", "tp",
+                "status", "exit_price", "exit_reason", "pnl", "fee", "source", "client_order_id", "mode",
+            ]
+            conn.execute("DROP TABLE IF EXISTS trades_v431")
             conn.execute(
-                f"INSERT INTO trades_v431 ({', '.join(have)}) SELECT {', '.join(have)} FROM trades"
+                "CREATE TABLE trades_v431 ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, opened_at TEXT NOT NULL, closed_at TEXT, "
+                "symbol TEXT NOT NULL, side TEXT NOT NULL, qty REAL NOT NULL, entry REAL, "
+                "planned_price REAL, stop REAL NOT NULL, tp REAL, "
+                "status TEXT NOT NULL DEFAULT 'PENDING', exit_price REAL, exit_reason TEXT, "
+                "pnl REAL, fee REAL NOT NULL DEFAULT 0, source TEXT, client_order_id TEXT, "
+                "mode TEXT NOT NULL, fill_qty REAL, exchange_order_id TEXT, "
+                "stop_order_id TEXT, tp_order_id TEXT)"
             )
-        conn.execute("DROP TABLE trades")
-        conn.execute("ALTER TABLE trades_v431 RENAME TO trades")
+            have = [c for c in old_cols if c in cols]
+            if have:
+                conn.execute(
+                    f"INSERT INTO trades_v431 ({', '.join(have)}) SELECT {', '.join(have)} FROM trades"
+                )
+            conn.execute("DROP TABLE trades")
+            conn.execute("ALTER TABLE trades_v431 RENAME TO trades")
+        # v4.5: stream tag (one open position per stream, ADR-006).
+        cols_now = {r["name"] for r in conn.execute("PRAGMA table_info(trades)").fetchall()}
+        if "stream" not in cols_now:
+            conn.execute("ALTER TABLE trades ADD COLUMN stream TEXT")
 
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.cfg.db_path, timeout=10)
@@ -324,12 +338,13 @@ class Store:
         with self._lock, self._conn() as conn:
             cur = conn.execute(
                 "INSERT INTO trades (opened_at, symbol, side, qty, entry, planned_price, stop, tp, "
-                "status, fee, source, client_order_id, mode, fill_qty) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?)",
+                "status, fee, source, client_order_id, stream, mode, fill_qty) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?)",
                 (_now(), trade["symbol"], trade["side"], trade["qty"], trade["entry"],
                  trade.get("planned_price"), trade["stop"], trade.get("tp"),
                  trade.get("fee", 0.0), trade.get("source", ""),
-                 trade.get("client_order_id") or None, self.cfg.mode, trade.get("fill_qty")),
+                 trade.get("client_order_id") or None, trade.get("stream") or None,
+                 self.cfg.mode, trade.get("fill_qty")),
             )
             return int(cur.lastrowid)
 
@@ -344,6 +359,7 @@ class Store:
         """
         cid = trade.get("client_order_id") or None
         symbol = trade["symbol"]
+        stream = str(trade.get("stream") or "").strip()[:100]
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         with self._lock:
             conn = self._conn_immediate()
@@ -357,10 +373,11 @@ class Store:
                         conn.execute("ROLLBACK")
                         raise DuplicateOrder(dict(row))
                 rows = conn.execute(
-                    "SELECT symbol FROM trades WHERE status IN ('OPEN', 'PENDING', 'UNKNOWN')"
+                    "SELECT symbol, stream FROM trades WHERE status IN ('OPEN', 'PENDING', 'UNKNOWN')"
                 ).fetchall()
-                if any(r["symbol"] == symbol for r in rows):
-                    raise RiskError(f"An open position already exists for {symbol}.")
+                if any(r["symbol"] == symbol and (r["stream"] or "") == stream for r in rows):
+                    suffix = f" (stream {stream})" if stream else ""
+                    raise RiskError(f"An open position already exists for {symbol}{suffix}.")
                 if len(rows) >= max_open:
                     raise RiskError(f"Max open positions reached ({max_open}).")
                 closed_today = conn.execute(
@@ -375,11 +392,11 @@ class Store:
                     )
                 cur = conn.execute(
                     "INSERT INTO trades (opened_at, symbol, side, qty, entry, planned_price, stop, tp, "
-                    "status, fee, source, client_order_id, mode) "
-                    "VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 'PENDING', 0, ?, ?, ?)",
+                    "status, fee, source, client_order_id, stream, mode) "
+                    "VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 'PENDING', 0, ?, ?, ?, ?)",
                     (_now(), symbol, trade["side"], float(trade["qty"]),
                      trade.get("planned_price"), float(trade["stop"]), trade.get("tp"),
-                     trade.get("source", ""), cid, self.cfg.mode),
+                     trade.get("source", ""), cid, stream or None, self.cfg.mode),
                 )
                 trade_id = int(cur.lastrowid)
                 conn.execute("COMMIT")
@@ -415,6 +432,32 @@ class Store:
             conn.execute(
                 "INSERT INTO audit_log (ts, action, detail) VALUES (?, ?, ?)",
                 (_now(), f"order_{status.lower()}", f"id={trade_id} {detail}"[:1000]),
+            )
+
+    def set_protection(self, trade_id: int, stop_order_id: Optional[str] = None,
+                       tp_order_id: Optional[str] = None) -> None:
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                "UPDATE trades SET stop_order_id = COALESCE(?, stop_order_id), "
+                "tp_order_id = COALESCE(?, tp_order_id) WHERE id = ?",
+                (stop_order_id, tp_order_id, int(trade_id)),
+            )
+
+    def mark_unknown_partial(self, trade_id: int, fill_price: float, filled_qty: float,
+                             stop_order_id: Optional[str], tp_order_id: Optional[str],
+                             detail: str = "") -> None:
+        """Partially filled order still open: keep the fill and protection IDs."""
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                "UPDATE trades SET status = 'UNKNOWN', entry = ?, qty = ?, fill_qty = ?, "
+                "stop_order_id = COALESCE(?, stop_order_id), "
+                "tp_order_id = COALESCE(?, tp_order_id) WHERE id = ?",
+                (float(fill_price), float(filled_qty), float(filled_qty),
+                 stop_order_id, tp_order_id, int(trade_id)),
+            )
+            conn.execute(
+                "INSERT INTO audit_log (ts, action, detail) VALUES (?, ?, ?)",
+                (_now(), "order_unknown", f"id={trade_id} {detail}"[:1000]),
             )
 
     def metrics(self) -> dict[str, Any]:
@@ -625,6 +668,11 @@ class RiskEngine:
 
 # ── TESTNET (ccxt sandbox only) ──────────────────────────────────────────────
 
+def _ex_symbol(cfg: Config, symbol: str) -> str:
+    """Exchange symbol for the configured market type (swap = USDT-M perp)."""
+    return ccxt_symbol(symbol, getattr(cfg, "market_type", "swap"))
+
+
 def _testnet_exchange(cfg: Config):
     if cfg.mode != "testnet":
         return None
@@ -637,6 +685,7 @@ def _testnet_exchange(cfg: Config):
         "apiKey": cfg.api_key,
         "secret": cfg.api_secret,
         "enableRateLimit": True,
+        "options": {"defaultType": getattr(cfg, "market_type", "swap")},
     })
     ex.set_sandbox_mode(True)   # Sandbox URLs only. Live trading is not implemented.
     return ex
@@ -645,7 +694,7 @@ def _testnet_exchange(cfg: Config):
 def _testnet_reference_price(cfg: Config, symbol: str) -> Optional[float]:
     try:
         ex = _testnet_exchange(cfg)
-        ticker = ex.fetch_ticker(symbol)
+        ticker = ex.fetch_ticker(_ex_symbol(cfg, symbol))
         last = ticker.get("last") or ticker.get("close")
         return float(last) if last else None
     except Exception as exc:
@@ -662,17 +711,18 @@ def _exchange_client_id(client_order_id: str) -> str:
 def _testnet_place(cfg: Config, symbol: str, side: str, qty: float,
                    client_order_id: Optional[str] = None) -> dict[str, Any]:
     ex = _testnet_exchange(cfg)
+    sym = _ex_symbol(cfg, symbol)
     params: dict[str, Any] = {}
     if client_order_id:
         params["newClientOrderId"] = _exchange_client_id(client_order_id)
     try:
-        order = ex.create_order(symbol, "market", side.lower(), qty, None, params or None)
+        order = ex.create_order(sym, "market", side.lower(), qty, None, params or None)
     except TypeError:
         # Simple fake/legacy client without the params argument.
-        order = ex.create_order(symbol, "market", side.lower(), qty)
+        order = ex.create_order(sym, "market", side.lower(), qty)
     price = order.get("average") or order.get("price")
     if not price:
-        ticker = ex.fetch_ticker(symbol)
+        ticker = ex.fetch_ticker(sym)
         price = ticker.get("last")
     if not price:
         raise RiskError("Testnet order filled but no fill price was returned.")
@@ -698,7 +748,7 @@ def _testnet_protect(cfg: Config, symbol: str, side: str, qty: float,
     params: dict[str, Any] = {"stopPrice": float(trigger_price), "reduceOnly": True}
     if client_order_id:
         params["newClientOrderId"] = _exchange_client_id(client_order_id)
-    order = ex.create_order(symbol, order_type, close_side, qty, None, params)
+    order = ex.create_order(_ex_symbol(cfg, symbol), order_type, close_side, qty, None, params)
     oid = order.get("id")
     if not oid:
         raise RiskError(f"Protective {order_type} order returned no id.")
@@ -710,16 +760,81 @@ def _testnet_cancel(cfg: Config, symbol: str, order_id: Optional[str]) -> None:
         return
     try:
         ex = _testnet_exchange(cfg)
-        ex.cancel_order(order_id, symbol)
+        ex.cancel_order(order_id, _ex_symbol(cfg, symbol))
     except Exception as exc:
         log.warning("Cancel order %s failed: %s", order_id, exc)
 
 
 def _testnet_close_position(cfg: Config, symbol: str, side: str, qty: float) -> dict[str, Any]:
-    """Emergency reduce-only market close (used when protection fails)."""
+    """Reduce-only market close (used for exits, risk breaches and protection failure)."""
     ex = _testnet_exchange(cfg)
     close_side = "sell" if str(side).upper() == "BUY" else "buy"
-    return ex.create_order(symbol, "market", close_side, qty, None, {"reduceOnly": True})
+    return ex.create_order(
+        _ex_symbol(cfg, symbol), "market", close_side, qty, None, {"reduceOnly": True}
+    )
+
+
+def _confirmed_close_fill(order: Any) -> float:
+    """Return the exchange fill price only when the exchange confirms the close."""
+    if not isinstance(order, dict):
+        raise RiskError("Exchange returned no close result.")
+    status = str(order.get("status") or "").lower()
+    px = order.get("average") or order.get("price")
+    filled = order.get("filled")
+    try:
+        filled_qty = float(filled) if filled not in (None, "") else None
+    except (TypeError, ValueError):
+        filled_qty = None
+    if status not in ("closed", "filled") or not px or (
+            filled_qty is not None and filled_qty <= 0):
+        raise RiskError(
+            f"Exchange did not confirm the close (status={status or 'unknown'})."
+        )
+    return float(px)
+
+
+def _testnet_qty(cfg: Config, symbol: str, qty: float, ref_price: float) -> float:
+    """Round size to exchange precision and enforce minimum amount/cost.
+
+    Tolerant of simple fake/legacy clients that do not expose market specs.
+    """
+    try:
+        ex = _testnet_exchange(cfg)
+    except Exception:
+        return float(qty)
+    out = float(qty)
+    try:
+        if hasattr(ex, "amount_to_precision"):
+            out = float(ex.amount_to_precision(_ex_symbol(cfg, symbol), out))
+    except Exception as exc:
+        log.warning("amount_to_precision failed for %s: %s", symbol, exc)
+    try:
+        markets = None
+        if isinstance(getattr(ex, "markets", None), dict) and ex.markets:
+            markets = ex.markets
+        elif hasattr(ex, "load_markets"):
+            markets = ex.load_markets()
+        if isinstance(markets, dict) and markets:
+            market = (markets.get(_ex_symbol(cfg, symbol)) or markets.get(symbol)
+                      or markets.get(ccxt_symbol(symbol, "swap")) or {})
+            limits = market.get("limits") or {}
+            min_amount = (limits.get("amount") or {}).get("min")
+            min_cost = (limits.get("cost") or {}).get("min")
+            if min_amount is not None and out < float(min_amount) - 1e-12:
+                raise RiskError(
+                    f"Order size {out} is below the exchange minimum amount {min_amount}."
+                )
+            if min_cost is not None and ref_price > 0 and out * float(ref_price) < float(min_cost) - 1e-9:
+                raise RiskError(
+                    f"Order value {out * float(ref_price):.2f} is below the exchange minimum {min_cost}."
+                )
+    except RiskError:
+        raise
+    except Exception as exc:
+        log.warning("Market spec check failed for %s: %s", symbol, exc)
+    if out <= 0:
+        raise RiskError("Order size rounded to zero by exchange precision.")
+    return out
 
 
 # ── SERVICE ──────────────────────────────────────────────────────────────────
@@ -736,6 +851,8 @@ class ExecutionService:
         acc = self.store.account()
         return {
             "mode": self.cfg.mode,
+            "market_type": self.cfg.market_type,
+            "server_time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "halted": acc["halted"],
             "equity": round(acc["equity"], 4),
             "daily_realized_pnl": round(self.store.daily_realized_pnl(), 4),
@@ -783,6 +900,8 @@ class ExecutionService:
             qty, _fee = self.risk.size_order(risk_body)
             raw_price = float(body["price"])
             est = estimate_fill(raw_price, side, self.cfg.slippage_bps)
+            if self.cfg.mode == "testnet":
+                qty = _testnet_qty(self.cfg, symbol, qty, est)
             stop = float(body["stop"])
             tp = float(body["take_profit"]) if body.get("take_profit") is not None else None
         except RiskError as exc:
@@ -799,6 +918,7 @@ class ExecutionService:
                 "planned_price": raw_price, "stop": stop, "tp": tp,
                 "source": str(body.get("source", ""))[:200],
                 "client_order_id": cid,
+                "stream": str(body.get("stream") or "").strip()[:100],
             }, self.cfg.max_open_positions, self.cfg.max_daily_loss_usd)
         except DuplicateOrder as dup:
             return self._duplicate_reply(dup.trade, cid)
@@ -839,10 +959,62 @@ class ExecutionService:
             return 500, {"ok": False, "reason": "Order returned no filled quantity.",
                          "trade_id": trade_id}
         if fill_status not in ("closed", "filled"):
-            # Partial or still-open order: do not guess a fill. Block the symbol
-            # until a person checks the row (status UNKNOWN holds the slot).
-            self.store.mark_status(
-                trade_id, "UNKNOWN", f"fill status={fill_status} filled={filled_qty}/{qty}",
+            # Partial or still-open order. A real position may already exist,
+            # so place protection for the filled part before blocking the row
+            # (status UNKNOWN still holds the slot until a person checks it).
+            stop_order_id = None
+            tp_order_id = None
+            if self.cfg.mode == "testnet" and filled_qty > 0:
+                actual_risk = filled_qty * abs(float(fill_price) - stop)
+                if actual_risk > self.cfg.max_risk_usd + 1e-9:
+                    try:
+                        _testnet_close_position(self.cfg, symbol, side, filled_qty)
+                    except Exception as exc:
+                        self.store.set_halted(True)
+                        log.error("Emergency close of partial fill failed: %s", exc)
+                    self.store.mark_status(
+                        trade_id, "FAILED",
+                        f"partial fill risk ${actual_risk:.2f} > ${self.cfg.max_risk_usd:.2f}; closed",
+                    )
+                    return 400, {
+                        "ok": False,
+                        "reason": (f"Partial fill risk ${actual_risk:.2f} exceeds max risk "
+                                   f"${self.cfg.max_risk_usd:.2f}. Position closed."),
+                        "trade_id": trade_id,
+                    }
+                try:
+                    stop_order_id = _testnet_protect(
+                        self.cfg, symbol, side, filled_qty, stop, "STOP_MARKET",
+                        (cid or f"t{trade_id}") + ":sl",
+                    )
+                except Exception as exc:
+                    log.error("Protective stop for partial fill failed: %s", exc)
+                    try:
+                        _testnet_close_position(self.cfg, symbol, side, filled_qty)
+                    except Exception as exc2:
+                        log.error("Emergency close after stop failure failed: %s", exc2)
+                    self.store.set_halted(True)
+                    self.store.mark_status(
+                        trade_id, "FAILED",
+                        f"partial fill stop failed: {exc}; emergency close; kill switch",
+                    )
+                    return 500, {
+                        "ok": False,
+                        "reason": (f"Protective stop failed for the partial fill: {exc}. "
+                                   f"Position closed and kill switch set."),
+                        "trade_id": trade_id,
+                    }
+                if tp is not None:
+                    try:
+                        tp_order_id = _testnet_protect(
+                            self.cfg, symbol, side, filled_qty, tp, "TAKE_PROFIT_MARKET",
+                            (cid or f"t{trade_id}") + ":tp",
+                        )
+                    except Exception as exc:
+                        self.store.audit("tp_order_failed", f"id={trade_id} partial {exc}")
+            self.store.mark_unknown_partial(
+                trade_id, float(fill_price), filled_qty, stop_order_id, tp_order_id,
+                f"fill status={fill_status} filled={filled_qty}/{qty}",
             )
             return 200, {"ok": True, "unknown": True,
                          "trade": self.store.trade_by_id(trade_id), "limits": self.cfg.limits()}
@@ -926,7 +1098,8 @@ class ExecutionService:
                     if not cid:
                         raise RiskError("PENDING order has no client_order_id")
                     order = ex.fetch_order(
-                        None, t["symbol"], params={"origClientOrderId": _exchange_client_id(cid)},
+                        None, _ex_symbol(self.cfg, t["symbol"]),
+                        params={"origClientOrderId": _exchange_client_id(cid)},
                     )
                 except Exception as exc:
                     self.store.audit("reconcile_mismatch", f"id={t['id']} fetch failed: {exc}")
@@ -948,27 +1121,50 @@ class ExecutionService:
                     self.store.audit("reconcile_mismatch", f"id={t['id']} status={status} filled={filled}")
                     mismatches.append({"id": t["id"], "status": status, "filled": filled})
             for t in self.store.trades_with_status("OPEN"):
+                sym_x = _ex_symbol(self.cfg, t["symbol"])
                 stop_id = t.get("stop_order_id")
                 if not stop_id:
                     self.store.audit("reconcile_mismatch", f"id={t['id']} OPEN without stop_order_id")
                     mismatches.append({"id": t["id"], "issue": "no protective stop order"})
+                else:
+                    try:
+                        stop_order = ex.fetch_order(stop_id, sym_x)
+                    except Exception as exc:
+                        self.store.audit("reconcile_mismatch", f"id={t['id']} stop fetch failed: {exc}")
+                        mismatches.append({"id": t["id"], "issue": str(exc)})
+                        stop_order = {}
+                    s_status = str(stop_order.get("status") or "").lower()
+                    if s_status in ("closed", "filled"):
+                        fill_px = stop_order.get("average") or stop_order.get("price") or t["stop"]
+                        try:
+                            self.store.close_trade(t["id"], float(fill_px), "SL")
+                            _testnet_cancel(self.cfg, t["symbol"], t.get("tp_order_id"))
+                            self.store.audit("reconcile_closed", f"id={t['id']} stop filled at {fill_px}")
+                        except Exception as exc:
+                            self.store.audit("reconcile_mismatch", f"id={t['id']} close failed: {exc}")
+                            mismatches.append({"id": t["id"], "issue": str(exc)})
+                        continue
+                # Target order may fill on the exchange while the row is OPEN.
+                tp_id = t.get("tp_order_id")
+                if not tp_id:
                     continue
                 try:
-                    stop_order = ex.fetch_order(stop_id, t["symbol"])
+                    tp_order = ex.fetch_order(tp_id, sym_x)
                 except Exception as exc:
-                    self.store.audit("reconcile_mismatch", f"id={t['id']} stop fetch failed: {exc}")
+                    self.store.audit("reconcile_mismatch", f"id={t['id']} tp fetch failed: {exc}")
                     mismatches.append({"id": t["id"], "issue": str(exc)})
                     continue
-                s_status = str(stop_order.get("status") or "").lower()
-                if s_status in ("closed", "filled"):
-                    fill_px = stop_order.get("average") or stop_order.get("price") or t["stop"]
-                    try:
-                        self.store.close_trade(t["id"], float(fill_px), "SL")
-                        _testnet_cancel(self.cfg, t["symbol"], t.get("tp_order_id"))
-                        self.store.audit("reconcile_closed", f"id={t['id']} stop filled at {fill_px}")
-                    except Exception as exc:
-                        self.store.audit("reconcile_mismatch", f"id={t['id']} close failed: {exc}")
-                        mismatches.append({"id": t["id"], "issue": str(exc)})
+                tp_status = str(tp_order.get("status") or "").lower()
+                if tp_status in ("closed", "filled"):
+                    fill_px = tp_order.get("average") or tp_order.get("price") or t.get("tp")
+                    if fill_px:
+                        try:
+                            self.store.close_trade(t["id"], float(fill_px), "TP")
+                            _testnet_cancel(self.cfg, t["symbol"], stop_id)
+                            self.store.audit("reconcile_closed", f"id={t['id']} tp filled at {fill_px}")
+                        except Exception as exc:
+                            self.store.audit("reconcile_mismatch", f"id={t['id']} close failed: {exc}")
+                            mismatches.append({"id": t["id"], "issue": str(exc)})
         else:
             # Paper mode: a PENDING row with no exchange fills at the planned price.
             for t in self.store.trades_with_status("PENDING"):
@@ -983,34 +1179,131 @@ class ExecutionService:
                     self.store.mark_status(t["id"], "FAILED", "reconcile: no price")
         return {"ok": True, "mismatches": mismatches}
 
+    def _confirm_testnet_exits(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Close OPEN rows only after the exchange confirms a protective fill.
+
+        Used by testnet /mark. It never closes a row from candle high/low
+        data. A row stays OPEN when the exchange order is still open, missing
+        or cannot be read.
+        """
+        closed: list[dict[str, Any]] = []
+        mismatches: list[dict[str, Any]] = []
+        try:
+            ex = _testnet_exchange(self.cfg)
+        except Exception as exc:
+            return [], [{"issue": f"exchange unavailable: {exc}"}]
+        for t in self.store.trades_with_status("OPEN"):
+            sym_x = _ex_symbol(self.cfg, t["symbol"])
+            found: Optional[tuple[str, float]] = None
+            for oid, reason in ((t.get("stop_order_id"), "SL"),
+                                (t.get("tp_order_id"), "TP")):
+                if not oid:
+                    continue
+                try:
+                    order = ex.fetch_order(oid, sym_x)
+                except Exception as exc:
+                    mismatches.append({"id": t["id"], "issue": f"fetch {reason} failed: {exc}"})
+                    continue
+                status = str((order or {}).get("status") or "").lower()
+                if status in ("closed", "filled"):
+                    px = (order.get("average") or order.get("price")
+                          or (t["stop"] if reason == "SL" else t.get("tp")))
+                    if px:
+                        found = (reason, float(px))
+                        break
+            if found is None:
+                continue
+            reason, px = found
+            try:
+                closed.append(self.store.close_trade(t["id"], px, reason))
+                if reason == "SL":
+                    _testnet_cancel(self.cfg, t["symbol"], t.get("tp_order_id"))
+                else:
+                    _testnet_cancel(self.cfg, t["symbol"], t.get("stop_order_id"))
+                self.store.audit(
+                    "exchange_confirmed_exit", f"id={t['id']} {reason} fill={px}"
+                )
+            except Exception as exc:
+                mismatches.append({"id": t["id"], "issue": f"close failed: {exc}"})
+        return closed, mismatches
+
     # POST /mark
     def mark(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Mark open positions. Optional ``bars`` = {stream_or_symbol: {high, low}}.
+
+        Paper: with a bar, the stop is checked first, then the target (same
+        as the backtest). Without a bar, the old close-price check runs.
+        Testnet: bars never close a row in the database. Only an exchange
+        confirmation of the protective stop/take-profit fill closes a row.
+        """
+        if self.cfg.mode == "testnet":
+            closed, mismatches = self._confirm_testnet_exits()
+            if closed:
+                self.store.audit("mark_closed", json.dumps(
+                    [{"id": c["id"], "reason": c["exit_reason"]} for c in closed]
+                ))
+            return 200, {"ok": True, "closed": closed,
+                         "open_positions": self.store.open_trades(),
+                         "confirmed_by_exchange": True, "mismatches": mismatches}
         prices = body.get("prices") or {}
         if not isinstance(prices, dict):
             return 400, {"ok": False, "reason": "prices must be an object {symbol: price}."}
+        bars = body.get("bars") or {}
+        if not isinstance(bars, dict):
+            bars = {}
+        exclude_raw = body.get("exclude_ids") or []
+        try:
+            exclude_ids = {int(x) for x in exclude_raw}
+        except (TypeError, ValueError):
+            exclude_ids = set()
         closed: list[dict[str, Any]] = []
         for t in self.store.open_trades():
             if t["status"] != "OPEN":
                 continue
-            px_raw = prices.get(t["symbol"])
-            if px_raw is None:
-                continue
-            try:
-                px = float(px_raw)
-            except (TypeError, ValueError):
+            # A position opened on the current bar is managed from the next bar on.
+            if int(t["id"]) in exclude_ids:
                 continue
             reason = None
             exit_price = None
-            if t["side"] == "BUY":
-                if px <= t["stop"]:
-                    reason, exit_price = "SL", t["stop"]
-                elif t["tp"] is not None and px >= t["tp"]:
-                    reason, exit_price = "TP", t["tp"]
+            key_stream = str(t.get("stream") or "")
+            bar = bars.get(key_stream) if key_stream else None
+            if bar is None:
+                bar = bars.get(t["symbol"])
+            bar_hi = bar_lo = None
+            if isinstance(bar, dict):
+                try:
+                    bar_hi, bar_lo = float(bar["high"]), float(bar["low"])
+                except (KeyError, TypeError, ValueError):
+                    bar_hi = bar_lo = None
+            if bar_hi is not None and bar_lo is not None:
+                if t["side"] == "BUY":
+                    if bar_lo <= t["stop"]:
+                        reason, exit_price = "SL", float(t["stop"])
+                    elif t["tp"] is not None and bar_hi >= t["tp"]:
+                        reason, exit_price = "TP", float(t["tp"])
+                else:
+                    if bar_hi >= t["stop"]:
+                        reason, exit_price = "SL", float(t["stop"])
+                    elif t["tp"] is not None and bar_lo <= t["tp"]:
+                        reason, exit_price = "TP", float(t["tp"])
             else:
-                if px >= t["stop"]:
-                    reason, exit_price = "SL", t["stop"]
-                elif t["tp"] is not None and px <= t["tp"]:
-                    reason, exit_price = "TP", t["tp"]
+                px_raw = prices.get(t["symbol"])
+                if px_raw is None:
+                    continue
+                try:
+                    px = float(px_raw)
+                except (TypeError, ValueError):
+                    continue
+                if t["side"] == "BUY":
+                    if px <= t["stop"]:
+                        reason, exit_price = "SL", t["stop"]
+                    elif t["tp"] is not None and px >= t["tp"]:
+                        reason, exit_price = "TP", t["tp"]
+                else:
+                    if px >= t["stop"]:
+                        reason, exit_price = "SL", t["stop"]
+                    elif t["tp"] is not None and px <= t["tp"]:
+                        reason, exit_price = "TP", t["tp"]
             if reason is not None:
                 closed.append(self.store.close_trade(t["id"], exit_price, reason))
         if closed:
@@ -1024,11 +1317,31 @@ class ExecutionService:
             price = float(body["price"])
             if price <= 0:
                 raise ValueError("price must be > 0.")
-            closed = self.store.close_trade(trade_id, price, "MANUAL")
+            reason = str(body.get("reason") or "MANUAL").upper()
+            if reason not in ("MANUAL", "TIME_EXIT", "RISK_HALT", "SIGNAL_EXIT"):
+                raise ValueError("reason must be MANUAL, TIME_EXIT, RISK_HALT or SIGNAL_EXIT.")
+            if self.cfg.mode == "testnet":
+                t = self.store.trade_by_id(trade_id)
+                if t is None or t.get("status") != "OPEN":
+                    raise ValueError("Open trade not found.")
+                try:
+                    fill = _testnet_close_position(
+                        self.cfg, t["symbol"], t["side"], float(t.get("qty") or 0.0)
+                    )
+                    price = _confirmed_close_fill(fill)
+                    _testnet_cancel(self.cfg, t["symbol"], t.get("stop_order_id"))
+                    _testnet_cancel(self.cfg, t["symbol"], t.get("tp_order_id"))
+                except Exception as exc:
+                    self.store.audit(
+                        "reconcile_mismatch", f"close id={trade_id} exchange failed: {exc}"
+                    )
+                    return 502, {"ok": False, "reason": f"Exchange close failed: {exc}",
+                                 "trade_id": trade_id}
+            closed = self.store.close_trade(trade_id, price, reason)
         except (KeyError, TypeError, ValueError) as exc:
             self.store.audit("close_rejected", str(exc))
             return 400, {"ok": False, "reason": str(exc)}
-        self.store.audit("close_manual", f"id={trade_id} price={price} pnl={closed['pnl']}")
+        self.store.audit("close_manual", f"id={trade_id} price={price} reason={reason} pnl={closed['pnl']}")
         return 200, {"ok": True, "trade": closed}
 
     # POST /kill
@@ -1043,10 +1356,14 @@ class ExecutionService:
                     continue
                 px = prices.get(t["symbol"], t["entry"])
                 try:
-                    closed.append(self.store.close_trade(t["id"], float(px), "KILL"))
                     if self.cfg.mode == "testnet":
+                        fill = _testnet_close_position(
+                            self.cfg, t["symbol"], t["side"], float(t.get("qty") or 0.0)
+                        )
+                        px = _confirmed_close_fill(fill)
                         _testnet_cancel(self.cfg, t["symbol"], t.get("stop_order_id"))
                         _testnet_cancel(self.cfg, t["symbol"], t.get("tp_order_id"))
+                    closed.append(self.store.close_trade(t["id"], float(px), "KILL"))
                 except Exception as exc:
                     log.warning("kill close failed: %s", exc)
         self.store.audit("kill_switch", f"close_all={bool(body.get('close_all'))}")
@@ -1068,7 +1385,7 @@ def make_handler(service: ExecutionService):
     cfg = service.cfg
 
     class Handler(BaseHTTPRequestHandler):
-        server_version = "VPOFAExec/4.2"
+        server_version = "VPOFAExec/4.5"
 
         def log_message(self, fmt, *args):
             log.debug("%s - %s", self.address_string(), fmt % args)

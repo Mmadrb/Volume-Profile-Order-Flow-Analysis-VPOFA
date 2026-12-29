@@ -9,9 +9,19 @@ execution_token.txt
 # Saved models (rebuild with training)
 vpofa_models/*.joblib
 vpofa_models/*.pkl
+vpofa_models/regime/
 
 # Python cache
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# Local environments, generated output, logs, and secrets
 .venv/
+venv/
+.env
+.env.*
+!.env.example
+*.log
+vpofa_models/
+.streamlit/secrets.toml

@@ -124,7 +124,7 @@ def test_training_and_backtest_mirror_the_signal_rule():
     closes = df["close"].to_numpy(dtype=float)
     atrs = df["atr_smoothed"].to_numpy(dtype=float)
     for t in res.trade_log:
-        # Signal bar, then entry at the NEXT bar open.
+        # Signal bar, then entry at the NEXT bar close (same rule as paper).
         i = int(df.index.get_loc(t["signal_time"]))
         assert int(df.index.get_loc(t["entry_time"])) == i + 1
         assert t["entry_time"] > t["signal_time"]
@@ -134,8 +134,10 @@ def test_training_and_backtest_mirror_the_signal_rule():
         assert t["direction"] == best["dir"]
         assert t["level"] == best["level"]
         assert float(t["ml_score"]) >= cfg.min_ml_score
-        o = float(df["open"].iloc[i + 1])
-        assert abs(t["entry"] - o) / o <= 0.001
+        c = float(df["close"].iloc[i + 1])
+        # Entry is the next close plus random adverse slippage N(0, 5 bps).
+        # 20 bps is 4 standard deviations, so a valid fill never exceeds it.
+        assert abs(t["entry"] - c) / c <= 0.002
     for a, b in zip(res.trade_log, res.trade_log[1:]):
         assert b["entry_time"] >= a["exit_time"]
 

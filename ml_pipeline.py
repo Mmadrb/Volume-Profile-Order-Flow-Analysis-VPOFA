@@ -1,14 +1,13 @@
 """
-VPOFA ML Pipeline — v4.3.1
+VPOFA ML Pipeline — v4.4.0
 ==========================
-The pipeline provides causal volume-profile features, model training,
-walk-forward validation, cost-aware backtesting, and grouped drift monitoring.
-Live and backtest decisions share the same decision rule.
+v4.4: removes the external forecast layer. One shared decision function
+for live and backtest, net PnL, no test-fold leakage, grouped drift PSI.
 
 Major changes from v3.0:
 
 IMMEDIATE:
-  - Shared cost settings (cost_settings): labels and backtest
+  - Shared cost settings (cost_settings): labels, backtest and the decision gate
   - Smoothed ATR (10-period SMA) for stop/target distances
   - Kelly minimum raised to 20 closed trades
   - Correlation size reduction: 1/sqrt(n) for grouped signals
@@ -71,7 +70,7 @@ log = logging.getLogger("vpofa.ml")
 # ─────────────────────────────────────────────────────────────────────────────
 # VERSION
 # ─────────────────────────────────────────────────────────────────────────────
-MODEL_VERSION = "4.3.1"
+MODEL_VERSION = "4.4.0"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # DEPENDENCY MANAGEMENT
@@ -193,7 +192,6 @@ class MLConfig:
     # Meta-labeling
     use_meta_labeling: bool    = False
     meta_label_threshold: float = 0.5
-
 
     # v4.0: Ensemble
     use_ensemble: bool         = False
@@ -693,6 +691,11 @@ def _vp_dict_from_arrays(
         else:
             break
     hvn_idx, _ = find_peaks(profile, height=np.percentile(profile, 60), distance=3)
+    # Strongest HVNs first (by profile volume), not by price position. The
+    # signal rule takes the first three, so they must be the three strongest.
+    hvn_idx = np.asarray(hvn_idx, dtype=int)
+    if len(hvn_idx) > 1:
+        hvn_idx = hvn_idx[np.argsort(profile[hvn_idx])[::-1]]
     hvz_mask   = profile >= np.percentile(profile, 90)
     return dict(
         centers=centers, profile=profile, poc=poc,
@@ -1045,25 +1048,6 @@ def compute_smoothed_atr(df: pd.DataFrame, period: int = 14, smooth: int = 10) -
     atr = pd.concat([hl, hcp, lcp], axis=1).max(axis=1).rolling(period).mean()
     # Smooth with SMA
     return atr.rolling(smooth).mean() if smooth > 1 else atr
-
-
-def drop_open_candle(df: pd.DataFrame, timeframe: str, now: Optional[pd.Timestamp] = None) -> tuple[pd.DataFrame, bool]:
-    """Remove the currently forming candle, if the final row has not closed."""
-    if df is None or df.empty:
-        return df, False
-    periods = {"1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min",
-               "1h": "1h", "4h": "4h", "1d": "1d"}
-    delta = pd.Timedelta(periods.get(str(timeframe), "1h"))
-    current = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
-    last = pd.Timestamp(df.index[-1])
-    if last.tzinfo is None:
-        last = last.tz_localize("UTC")
-    else:
-        last = last.tz_convert("UTC")
-    current = current.tz_localize("UTC") if current.tzinfo is None else current.tz_convert("UTC")
-    if current < last + delta:
-        return df.iloc[:-1].copy(), True
-    return df, False
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1637,7 +1621,7 @@ def generate_labels(
     y_return    = np.full(n, np.nan)
     y_valid     = np.zeros(n, dtype=bool)
 
-    # Shared cost settings used by labels and backtests.
+    # shared cost settings (same numbers as the backtest and the gate)
     _costs = cost_settings(cfg)
     tc = _costs["round_trip_cost"]
     slip_per_side = _costs["slippage_per_side"]
@@ -2227,6 +2211,9 @@ def train_model(
     y_v = y_a.loc[valid, y_col].values.astype(float)
     y_ret_v = y_a.loc[valid, "y_return"].values
     mask = ~np.isnan(y_v); X_c = X_v[mask]; y_c = y_v[mask]; y_ret_c = y_ret_v[mask]
+    if feature_subset:
+        valid_cols = [f for f in feature_subset if f in X_c.columns]
+        X_c = X_c[valid_cols] if valid_cols else X_c
     if len(X_c) < cfg.min_train_bars: return _empty(f"Insufficient data: {len(X_c)} bars", len(X_c))
 
     splits = purged_walk_forward_splits(len(X_c), cfg.n_folds, cfg.embargo_bars, cfg.min_train_bars, cfg.min_test_bars)
@@ -2487,8 +2474,7 @@ def train_model(
 def cost_settings(cfg: MLConfig = ML_CFG) -> dict[str, float]:
     """Single source of truth for trading costs (v4.3).
 
-    Used by label generation and the backtest.
-    decision gate. Defaults: 0.1% commission per side + 5 bps slippage
+    Used by label generation, the backtest and the decision gate. Defaults: 0.1% commission per side + 5 bps slippage
     per side, so the round-trip cost is 0.30%.
     """
     fee = float(cfg.backtest_commission)
@@ -2534,7 +2520,6 @@ def apply_ml_filter(
 
         feat_dict = engineer_features(df, vp, signal=sig, cfg=cfg,
                                       lob_feed=lob_feed, multi_tf_data=multi_tf_data)
-
 
         # v4.0: Regime-aware prediction
         regime = detect_regime(df)
@@ -2857,8 +2842,10 @@ def run_backtest(
 
       - Signals come from generate_vp_signals() on a past-only VP per bar.
       - Each signal goes through decide_bar() with the ML score, ATR% and the
-        No private backtest rule.
-      - Entry is at the OPEN of the next bar (live you act after the close).
+        regime context for that bar. No private backtest rule.
+      - Entry is at the CLOSE of the next bar (same as paper: the price
+        visible when that bar closes). The entry bar is not used to mark
+        stop or target.
       - PnL is NET: entry fee + exit fee are in every trade. The entry fee is
         taken from capital at entry and again in the trade record, so
         ``capital - initial_capital == sum(pnl) - funding_total``.
@@ -2900,7 +2887,6 @@ def run_backtest(
         except Exception:
             return BacktestResult()
 
-    opens   = df["open"].to_numpy(dtype=float)
     highs   = df["high"].to_numpy(dtype=float)
     lows    = df["low"].to_numpy(dtype=float)
     closes  = df["close"].to_numpy(dtype=float)
@@ -2949,14 +2935,16 @@ def run_backtest(
     for i in range(n):
         bar_time = df.index[i]
 
-        # 1) Enter a pending signal at this bar's open (bar after the signal)
+        # 1) Enter a pending signal at this bar's close (bar after the signal).
+        # Same rule as the paper runner: the next bar's close is the price
+        # visible at the time of the fill.
         if pending is not None and position is None:
             sig = pending
             pending = None
-            o = opens[i]
-            if np.isfinite(o) and o > 0:
-                slip = abs(rng.normal(0, cfg.backtest_slippage_bps / 10000 * o))
-                fill = o + slip if sig["dir"] == "LONG" else o - slip
+            c = closes[i]
+            if np.isfinite(c) and c > 0:
+                slip = abs(rng.normal(0, cfg.backtest_slippage_bps / 10000 * c))
+                fill = c + slip if sig["dir"] == "LONG" else c - slip
                 stop, tp = sig["stop"], sig["tp"]
                 gap_ok = (stop < fill < tp) if sig["dir"] == "LONG" else (tp < fill < stop)
                 if gap_ok:
@@ -2977,8 +2965,10 @@ def run_backtest(
                             "level": sig["level"], "rr": sig["rr"],
                         }
 
-        # 2) Manage an open position with this bar's high/low
-        if position is not None:
+        # 2) Manage an open position with this bar's high/low.
+        # The entry bar is skipped: a position filled at its close is managed
+        # from the next bar on (same as paper mark with exclude_ids).
+        if position is not None and i > position["entry_idx"]:
             bars_held = i - position["entry_idx"]
             if bars_held > 0 and funding_every > 0 and bars_held % funding_every == 0:
                 funding = position["notional"] * cfg.backtest_funding_rate
@@ -3000,8 +2990,10 @@ def run_backtest(
                 _close_position("LIQUIDATION", closes[i], 0.0, bar_time, i)
                 break
 
-        # 3) Look for a new signal at this bar close (scored bars only)
-        if position is None and pending is None and i + 1 < n and bar_time in score_map:
+        # 3) Look for a new signal at this bar close (scored bars only).
+        # Need at least vp_window closed bars, same as the runner (NO_TRADE before).
+        if (position is None and pending is None and i + 1 < n
+                and i + 1 >= window and bar_time in score_map):
             sc = float(score_map[bar_time])
             atr_i = atrs[i]
             if np.isfinite(sc) and np.isfinite(atr_i) and atr_i > 0 and closes[i] > 0:
@@ -3010,10 +3002,8 @@ def run_backtest(
                 if sigs:
                     best = max(sigs, key=lambda s: float(s.get("rr", 0.0)))
                     # Shared decision rule: identical to the Live tab.
-                    dec = decide_bar(
-                        best, sc, atr_i / closes[i] * 100.0,
-                        cfg, model_valid=True,
-                    )
+                    dec = decide_bar(best, sc, atr_i / closes[i] * 100.0, cfg,
+                                     model_valid=True)
                     if dec.action in ("LONG", "SHORT") and dec.size_factor > 0:
                         pending = {
                             "dir": dec.action, "stop": float(dec.stop), "tp": float(dec.tp),

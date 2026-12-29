@@ -1,2 +1,62 @@
-open the terminal
-run: streamlit run ml_dashboard.py
+VPOFA v4.6 — how to run
+
+Run these commands from the repository root.
+
+1. Install:
+   python3 -m venv .venv
+   .venv/bin/python -m pip install --upgrade pip
+   .venv/bin/python -m pip install -r requirements-dev.txt
+
+2. Tests (full suite, includes the dashboard tests):
+   .venv/bin/python -m pytest tests -q
+
+3. Dashboard:
+   .venv/bin/python -m streamlit run ml_dashboard.py
+   Equity & Drawdown has three tabs: Backtest Comparison, Paper Equity,
+   Shadow Comparison.
+
+4. Baseline backtest on real frozen data (VP rule, no ML; data is not shipped):
+   .venv/bin/python fetch_binance_data.py --symbols BTCUSDT ETHUSDT \
+       --timeframe 4h --start 2021-01 --end 2026-11
+   .venv/bin/python fetch_binance_data.py --symbols BTCUSDT ETHUSDT \
+       --timeframe 1h --start 2021-01 --end 2026-11
+   .venv/bin/python run_baseline_backtest.py --symbols BTCUSDT ETHUSDT \
+       --timeframes 4h 1h --start 2021-01 --end 2026-11 \
+       --out results/baseline_multi_year.json
+
+5. Paper run (four streams: BTC/USDT 1h, 4h; ETH/USDT 1h, 4h; NO live orders).
+   ONE account-wide position slot: the Execution Service cap must match
+   StrategyRiskConfig.max_account_positions=1. Risk per trade is 1% of
+   10000 USD = 100 USD, so the risk cap is 100 USD.
+
+   Terminal A — Execution Service (paper only):
+     VPOFA_EXEC_MODE=paper VPOFA_EXEC_MAX_OPEN_POSITIONS=1 \
+     VPOFA_EXEC_MAX_POSITION_USD=10000 VPOFA_EXEC_MAX_RISK_USD=100 \
+     VPOFA_EXEC_MAX_ORDERS_PER_MIN=30 VPOFA_EXEC_SYMBOLS="BTC/USDT,ETH/USDT" \
+     .venv/bin/python execution_service.py
+
+   Terminal B — Trading Runner (one cycle, or 24/7 loop):
+     .venv/bin/python trading_runner.py --once --source auto
+     .venv/bin/python trading_runner.py --loop --source ccxt
+   The runner warns when an Execution limit is below the strategy setting.
+   It writes one equity snapshot (equity_snapshots) after each cycle.
+
+6. Learning Jobs (scheduled, separate from the runner; never promotes itself):
+     .venv/bin/python learning_jobs.py run --source auto
+     .venv/bin/python learning_jobs.py paper-status
+     .venv/bin/python learning_jobs.py shadow <model_id> --by owner --role owner
+     .venv/bin/python learning_jobs.py activate <request_id> --by owner --role owner
+   Admin approval happens in the dashboard (Agent Activity) before activate.
+   shadow <model_id> is an admin action. It starts Shadow Mode: the runner
+   evaluates the champion arm and the challenger arm on the same forward
+   bars, with the same rule, capital, risk config and cost model. No order
+   is sent for the shadow arms. Promotion needs 100 closed challenger shadow
+   trades, 30 closed champion-arm shadow trades, higher net PnL and higher
+   expectancy after costs, plus the paper minimums.
+
+7. Weekly training schedule (systemd timer):
+   See deploy/README.md and deploy/vpofa-learning.service / .timer.
+
+Contracts and decisions:
+  ENGINE_CONTRACT.md, ARCHITECTURE_DECISIONS.md, DATA_API_CONTRACTS.md
+  STRATEGY_SPEC.md, AUDIT.md

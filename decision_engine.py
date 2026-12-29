@@ -1,6 +1,6 @@
-"""VPOFA decision layer (v4.3) — LONG, SHORT and NO-TRADE decisions.
+"""VPOFA decision layer (v4.4) — LONG, SHORT and NO-TRADE decisions.
 
-Takes the existing VP-level signal rule and optional LightGBM score, then
+Takes the existing VP-level signal rule and the optional LightGBM score and
 returns explicit decisions:
 
     action = "LONG" | "SHORT" | "NO_TRADE"
@@ -9,8 +9,9 @@ A decision is approved only when every enabled check passes. Rejected
 candidates stay in the list as NO_TRADE with human-readable reasons, so
 the dashboard can explain why nothing was traded.
 
-Sizing: approved size is the minimum of the ML size, signal size,
-correlation reduction, and portfolio-risk scaling, clipped to [0, 1].
+Sizing: approved size = min(ML size, gate size, correlation reduction,
+portfolio risk scaling), clipped to [0, 1]. Regime permission, cost checks
+and risk limits live in ``strategy_engine.py``.
 
 Automatic execution: ``send_decision_to_execution`` posts an approved
 decision to the existing execution service (paper or testnet only, never
@@ -31,15 +32,20 @@ from typing import Any, Optional
 import numpy as np
 import pandas as pd
 
-from ml_pipeline import (
-    ML_CFG, MLConfig, apply_ml_filter, ml_score_to_size_mult, round_trip_cost_pct,
-)
+from ml_pipeline import ML_CFG, MLConfig, apply_ml_filter, ml_score_to_size_mult
 
 log = logging.getLogger("vpofa.decision")
 
 
+def _finite(v: Any) -> bool:
+    try:
+        return bool(np.isfinite(float(v)))
+    except (TypeError, ValueError):
+        return False
+
+
 # ─────────────────────────────────────────────────────────────────────────────
-# SHARED DECISION FUNCTION (v4.3.1) — one rule for live labels and backtest
+# SHARED DECISION FUNCTION — one rule for live labels and backtest
 # ─────────────────────────────────────────────────────────────────────────────
 
 @dataclass
@@ -64,7 +70,7 @@ def decide_bar(
     """The single trading decision for one bar and one candidate signal.
 
     Both ``build_decisions`` (live) and ``run_backtest`` call this function
-    with the same inputs: VP signal, ML score, and ATR%. Returns action,
+    with the same inputs: VP signal, ML score and ATR%. Returns action,
     stop, take-profit and the size factor.
 
     ``model_valid=False`` keeps the old live rule when no trained model
@@ -83,42 +89,34 @@ def decide_bar(
     level = str(signal.get("level", ""))
     gate_size = float(signal.get("size_mult", 1.0) or 0.0)
     reasons: list[str] = []
-    approved = True
 
     if model_valid:
         score = float(ml_score) if ml_score is not None else float("nan")
         if not np.isfinite(score) or score < float(cfg.min_ml_score):
-            approved = False
             reasons.append(
                 f"ML score {score:.2f} is below the {cfg.min_ml_score:.2f} minimum"
             )
-            base = 0.0
-        else:
-            base = min(float(ml_score_to_size_mult(score, cfg)), gate_size)
+            return Decision(action="NO_TRADE", stop=0.0, tp=0.0, size_factor=0.0,
+                            reasons=reasons, level=level, rr=rr)
+        base = min(float(ml_score_to_size_mult(score, cfg)), gate_size)
+        note = "ML score check passed"
     else:
         base = gate_size
+        note = "VP signal accepted (no model)"
+
     if base_size is not None:
         base = float(base_size)
-
-    if not approved:
-        return Decision(action="NO_TRADE", stop=0.0, tp=0.0, size_factor=0.0,
-                        reasons=reasons, level=level, rr=rr)
     size = round(float(np.clip(base, 0.0, 1.0)), 3)
     if size <= 0.0:
         return Decision(action="NO_TRADE", stop=0.0, tp=0.0, size_factor=0.0,
                         reasons=["Position size is zero"], level=level, rr=rr)
-    note = "ML score check passed" if model_valid else "VP signal accepted (no model)"
     return Decision(action=direction, stop=stop, tp=tp, size_factor=size,
                     reasons=[note], level=level, rr=rr)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-def _finite(v: Any) -> bool:
-    try:
-        return bool(np.isfinite(float(v)))
-    except (TypeError, ValueError):
-        return False
-
+# DECISIONS (live view)
+# ─────────────────────────────────────────────────────────────────────────────
 
 def build_decisions(
     signals: list[dict],
@@ -132,13 +130,8 @@ def build_decisions(
     multi_tf_data: Any = None,
     price_data: Optional[dict[str, pd.Series]] = None,
 ) -> list[dict]:
-    """Return decision dicts: one per candidate signal plus NO_TRADE rows.
-
-    A candidate is approved when its ML score is at least
-    ``cfg.min_ml_score`` (or when no valid model exists).
-    """
+    """Return decision dicts: one per candidate signal plus NO_TRADE rows."""
     signal_time = pd.Timestamp(df.index[-1]).isoformat() if df is not None and len(df) else ""
-
     price = float(pd.to_numeric(df["close"], errors="coerce").iloc[-1]) if df is not None and len(df) else 0.0
     atr = 0.0
     if df is not None and len(df):
@@ -174,8 +167,7 @@ def build_decisions(
         return d
 
     if not enriched:
-        reasons = ["No VP-level signal at current price"]
-        return [_base(reasons=reasons)]
+        return [_base(reasons=["No VP-level signal at current price"])]
 
     decisions: list[dict] = []
     for sig in enriched:
@@ -184,10 +176,8 @@ def build_decisions(
             continue
         ml_score = round(float(sig.get("ml_score", 0.5)), 4)
         base_size = float(sig.get("ml_size_mult", sig.get("size_mult", 1.0)))
-        dec = decide_bar(
-            sig, ml_score, atr_pct, cfg,
-            model_valid=model_valid, base_size=base_size,
-        )
+        dec = decide_bar(sig, ml_score, atr_pct, cfg, model_valid=model_valid,
+                         base_size=base_size)
         approved = dec.action in ("LONG", "SHORT")
         decisions.append(_base(
             action=dec.action,
@@ -211,11 +201,10 @@ def build_decisions(
     approved_long = [d for d in decisions if d["approved"] and d["action"] == "LONG"]
     approved_short = [d for d in decisions if d["approved"] and d["action"] == "SHORT"]
     if approved_long and approved_short:
-        def _rank(d: dict) -> tuple[float, float]:
-            edge = 0.0
-            return (edge, float(d.get("ml_score") or 0.0))
-
-        best_side = "LONG" if max(map(_rank, approved_long)) >= max(map(_rank, approved_short)) else "SHORT"
+        best_side = ("LONG"
+                     if max(float(d.get("ml_score") or 0.0) for d in approved_long)
+                     >= max(float(d.get("ml_score") or 0.0) for d in approved_short)
+                     else "SHORT")
         for d in decisions:
             if d["approved"] and d["action"] != best_side:
                 d["approved"] = False
@@ -225,14 +214,8 @@ def build_decisions(
                     "Conflicting LONG and SHORT signals; the higher-ranked side wins"
                 )
 
-    decisions.sort(
-        key=lambda d: (
-            bool(d["approved"]),
-            float(d.get("ml_score") or 0.0),
-            0.0,
-        ),
-        reverse=True,
-    )
+    decisions.sort(key=lambda d: (bool(d["approved"]), float(d.get("ml_score") or 0.0)),
+                   reverse=True)
     return decisions
 
 
@@ -248,7 +231,7 @@ def decision_key(d: dict) -> str:
 
 
 def decision_metrics(decisions: list[dict]) -> dict[str, Any]:
-    """Count decisions, actions and reject reasons (M7 real metrics)."""
+    """Count decisions, actions and reject reasons."""
     out: dict[str, Any] = {
         "total": len(decisions or []),
         "approved": 0,
@@ -266,8 +249,7 @@ def decision_metrics(decisions: list[dict]) -> dict[str, Any]:
             out["no_trade"] += 1
             for r in (d.get("reasons") or []):
                 text = str(r)
-                if text in ("ML score check passed",
-                            "VP signal accepted (no model)"):
+                if text in ("ML score check passed", "VP signal accepted (no model)"):
                     continue
                 out["reject_reasons"][text] = out["reject_reasons"].get(text, 0) + 1
     return out
@@ -303,10 +285,7 @@ def send_decision_to_execution(
 
     The service is paper/testnet only and enforces its own hard risk
     limits. ``risk_fraction`` carries the decision size (0..1] so the
-    service scales its configured max risk per trade. ``client_order_id``
-    (default: ``decision_key(decision)``) is a persistent idempotency key:
-    the service stores it in SQLite and never opens a second order for the
-    same key, even after a restart or from another session.
+    service scales its configured max risk per trade.
     """
     if not decision or not decision.get("approved"):
         return False, "Decision is not approved; nothing sent."

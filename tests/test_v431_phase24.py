@@ -1,4 +1,4 @@
-"""VPOFA regression tests for drift monitoring and model persistence."""
+"""Phase 2 & 4 safety tests: drift groups, feature report, model checksum, metrics."""
 
 import numpy as np
 import pandas as pd
@@ -6,7 +6,6 @@ import pytest
 
 import decision_engine as de
 import ml_pipeline as mp
-import storage
 from helpers import make_df
 
 
@@ -29,7 +28,7 @@ def test_drift_psi_is_grouped_and_clean_window_is_monitor():
     idx = pd.date_range("2026-01-01", periods=400, freq="1h")
     feats = [f for g in ("price_returns", "technical", "order_flow")
              for f in mp.FEATURE_GROUPS[g] if f not in ("bull_div_flag", "bear_div_flag",
-                                                         "stb_bid_5bar")]
+                                                         "stk_bid_5bar")]
     X = pd.DataFrame(rng.normal(size=(400, len(feats))), index=idx, columns=feats)
     y_ret = pd.Series(rng.normal(0, 0.01, 400), index=idx)
     y_lab = pd.Series((rng.random(400) < 0.5).astype(float), index=idx)
@@ -38,7 +37,6 @@ def test_drift_psi_is_grouped_and_clean_window_is_monitor():
         is_valid = True
         feature_names = feats
         avg_accuracy = 0.5
-        model = None
 
         class _M:
             @staticmethod
@@ -48,13 +46,13 @@ def test_drift_psi_is_grouped_and_clean_window_is_monitor():
         model = _M()
 
     train_sample = X.iloc[:300]
-    X_recent = X.iloc[300:350]          # same distribution, clean window
+    X_recent = X.iloc[300:350]
     report = mp.monitor_drift(
         _ConstModel(), X_recent, y_ret.iloc[300:350], train_sample,
         cfg=mp.MLConfig(), y_recent_label=y_lab.iloc[300:350], label_type="tp_hit",
     )
-    assert report.feature_drift_scores                # per-feature PSI is kept
-    assert report.feature_group_drift_scores          # scores are grouped
+    assert report.feature_drift_scores
+    assert report.feature_group_drift_scores
     assert set(report.feature_group_drift_scores) <= {"price_returns", "technical", "order_flow"}
     assert report.psi_threshold_used == pytest.approx(0.20)
     assert report.bonferroni_adjusted is False
@@ -62,15 +60,13 @@ def test_drift_psi_is_grouped_and_clean_window_is_monitor():
     assert report.action == "MONITOR", (report.action, report.reason,
                                         report.feature_group_drift_scores)
 
-    # Strong shift: group PSI is high -> RETRAIN/REFIT, never RETIRE without an
-    # accuracy drop (PSI alone is not enough).
     X_shift = X.iloc[300:350].apply(lambda c: c * 5.0 + 50.0)
     report2 = mp.monitor_drift(
         _ConstModel(), X_shift, y_ret.iloc[300:350], train_sample,
         cfg=mp.MLConfig(), y_recent_label=y_lab.iloc[300:350], label_type="tp_hit",
     )
     assert any(v > 0.20 for v in report2.feature_group_drift_scores.values())
-    assert report2.action in ("RETRAIN", "REFIT"), (report2.action, report2.reason)
+    assert report2.action in ("RETRAIN", "REFIT")
     assert report2.action != "RETIRE"
 
 
@@ -103,20 +99,16 @@ def test_model_save_load_checksum_and_trusted_path(tmp_path):
     sidecar = type(path)(str(path) + ".sha256")
     assert sidecar.exists()
 
-    # trusts only the given folder for this test
     loaded = mp.TrainedModel.load(str(path), trusted_dir=str(model_dir))
     assert loaded.is_valid and loaded.symbol == "TEST/USDT"
 
-    # outside the trusted folder -> refused
     with pytest.raises(ValueError, match="outside"):
         mp.TrainedModel.load(str(path))
 
-    # missing sidecar -> refused
     sidecar.unlink()
     with pytest.raises(ValueError, match="checksum file is missing"):
         mp.TrainedModel.load(str(path), trusted_dir=str(model_dir))
 
-    # changed file -> refused
     sidecar.write_text("0" * 64 + "  " + path.name + "\n")
     with pytest.raises(ValueError, match="checksum mismatch"):
         mp.TrainedModel.load(str(path), trusted_dir=str(model_dir))
