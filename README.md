@@ -1,214 +1,150 @@
-# VPOFA v4.6 — Market Regime Intelligence & Research Platform
+# VPOFA v4.3.2
 
 ## About
 
-VPOFA is an evidence-driven trading research platform. It detects the
-current market regime from trailing data, gives that regime permission to
-trade or not, tests a Volume Profile (VP) strategy with explicit rules,
-and runs comparable experiments to find out whether machine learning adds
-value.
+VPOFA is a research and education platform for studying cryptocurrency market structure with volume profile, OHLCV-derived order-flow proxies, machine-learning filters, walk-forward validation, backtesting, and a Streamlit dashboard. It can also run a separate paper/testnet execution service with explicit risk controls.
 
-**No profitability is promised. Live trading is disabled in this build.**
-The v4.3 external forecast layer is removed completely.
+The project is intended for research, testing, and learning. It does not promise profitability, does not ship a ready-made trading model, and must not be used for live-money trading. Train and evaluate models on your own data, inspect the validation reports, and keep automatic execution disabled until the paper and testnet paths have been independently verified.
 
-## Quick start
+## What is included
+
+- **Dashboard:** `ml_dashboard.py` provides data loading, volume-profile signals, ML training, drift monitoring, paper-trade records, and backtests.
+- **Research pipeline:** `ml_pipeline.py` contains features, labels, purged walk-forward training, model persistence, and cost-aware backtesting.
+- **Decision layer:** `decision_engine.py` shares the decision rule between the live dashboard and backtester.
+- **Forecast layer:** `kronos_engine.py` and `vendor/kronos/` provide the optional forecast integration documented in `KRONOS_INTEGRATION.md`.
+- **Execution service:** `execution_service.py` is a separate HTTP service restricted to paper mode or Binance USDⓈ-M testnet. Live mode is rejected by the code.
+- **Data tools:** `fetch_binance_data.py` downloads and freezes public Binance monthly klines with checksums.
+- **Arm comparison:** `compare_arms.py` compares the configured research arms on frozen data and writes reports to `results/`.
+- **Tests:** `tests/` contains offline tests for the pipeline, dashboard, storage, execution safety, data freezing, and forecast integration.
+
+## Requirements
+
+Use Python 3.12 when possible. The project requires the packages listed in `requirements-dev.txt`, which includes the dashboard, data, ML, and test dependencies. PyTorch and the additional forecast packages are listed separately in `requirements-kronos.txt`.
+
+## Installation
+
+Run commands from the repository root:
 
 ```bash
-# from the repository root
 python3 -m venv .venv
 .venv/bin/python -m pip install --upgrade pip
-.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/pip install -r requirements-dev.txt
+```
 
-# tests
+For the optional forecast layer, install CPU PyTorch and the forecast dependencies:
+
+```bash
+.venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
+.venv/bin/pip install -r requirements-kronos.txt
+```
+
+For reproducible dependency versions, review `constraints.txt` before applying it to the environment. Do not install credentials or secrets from a file in the repository.
+
+## Run the tests
+
+```bash
 .venv/bin/python -m pytest tests -q
+```
 
-# dashboard
+The tests use temporary databases and fake exchange/predictor components. They do not place live orders. A warning is not the same as a passing performance claim; inspect the test output and research reports separately.
+
+## Run the dashboard
+
+```bash
 .venv/bin/python -m streamlit run ml_dashboard.py
 ```
 
-Optional exact tested versions are in `constraints.txt`; to install those pins instead, use
-`.venv/bin/python -m pip install -r constraints.txt`.
+Open the local Streamlit URL shown in the terminal. On first launch, the dashboard asks you to create the owner account. User data is stored in SQLite; set `VPOFA_DB_PATH` if you need a different database location.
 
-## Modules
+The dashboard can fetch public market data through its configured providers. It removes the open candle before analysis and uses the closed history for volume-profile features and decisions. Automatic execution is off by default.
 
-| File | Purpose |
-|---|---|
-| `data_layer.py` | OHLCV validation, raw vs processed storage, SHA-256 data version, order-flow provenance (`TRADE_DERIVED`, `OHLCV_PROXY`, `UNAVAILABLE`). |
-| `engine_contracts.py` | Shared message shapes: `MarketSnapshot`, `RegimeContext`, `DecisionRecord`, `TradeOutcome`, paper stream list and one snapshot builder (CCXT or local). |
-| `ml_engine.py` | ML Engine: `detect_regime(snapshot)` -> `RegimeContext` (fail-closed). Saves and loads regime model artifacts with a SHA-256 check. |
-| `trading_runner.py` | Separate process: one cycle per closed bar and stream (data -> regime -> rule -> decision -> Execution Service -> outcomes). |
-| `learning_jobs.py` | Scheduled jobs: paper evidence, challenger training, promotion gates (ECE, trade counts, weeks, shadow evidence), promotion requests, admin-only shadow start and activation. |
-| `shadow_engine.py` | Shadow Mode numbers: fill, close PnL, per-arm summary, champion vs challenger comparison (no orders). |
-| `run_baseline_backtest.py` | Baseline backtest on frozen real data (VP rule, no ML, cost levels 0 / 0.14 / 0.30%). |
-| `ml_system.py` | Deprecated compatibility wrapper for the retired `ml_system.py` (ADR-001). No Yahoo Finance. |
-| `exchange_gateway.py` | Read-only public market data and optional read-only account data. Live orders are blocked. |
-| `fetch_binance_data.py` | Public Binance monthly kline downloader with checksums, frozen CSV and data hash. |
-| `regime_engine.py` | Causal regime features, trailing labels, Rule / LightGBM / Gaussian HMM detectors, walk-forward evaluation, calibration and regime metrics. |
-| `strategy_engine.py` | Explicit VP strategy rules, cost model, risk limits, fixed-fractional sizing, final decision combination. |
-| `research_engine.py` | Backtester, arms A/B/C/D runner, cost sensitivity, multi-timeframe alignment, experiment summaries. |
-| `research_agent.py` | AI research agent workflow, approval gates, markdown report. |
-| `ml_dashboard.py` | Streamlit dashboard (8 pages; Equity page has Backtest, Paper and Shadow tabs). |
-| `storage.py` | SQLite: users, paper trades, training runs, audit log, experiment registry, approvals, equity snapshots, shadow ledger. |
-| `deploy/` | systemd service and timer files for the weekly Learning Job, with install notes. |
-| `ml_pipeline.py` | Legacy LightGBM feature/label trainer and v4.3.1 backtest (kept for tests and tooling). |
-| `decision_engine.py` | Legacy ML decision function and execution hand-off. |
-| `execution_service.py` | Separate process: paper/testnet orders, protective orders, reconcile, metrics. |
-| `STRATEGY_SPEC.md` | Exact strategy rules and the full look-ahead review. |
-| `AUDIT.md` | Repository and strategy audit (Phase One). |
+## Freeze Binance data
 
-## Workflow
+The downloader writes under `data/binance/` and records checksums:
 
-1. **Data** — download frozen data (kept out of Git):
+```bash
+.venv/bin/python fetch_binance_data.py \
+  --symbols BTCUSDT ETHUSDT \
+  --timeframe 4h \
+  --start 2024-01
+```
 
-   ```bash
-   .venv/bin/python fetch_binance_data.py --symbols BTCUSDT ETHUSDT --timeframe 4h --start 2024-01
-   ```
+The supplied repository includes frozen BTCUSDT and ETHUSDT 4-hour data and the associated manifests/checksums. Treat those files as research inputs, not as a guarantee that the strategy works in production.
 
-   Output: `data/binance/frozen/um/<SYMBOL>-<tf>.csv` with a `.json` meta
-   file and SHA-256 data hash. Put a prepared dataset under
-   `data/processed/binance/` with `DataLayer.save_processed` to load it in
-   the dashboard. The dashboard can also fetch public data (read-only).
+## Compare research arms
 
-2. **Regime** — `regime_engine` builds 39 causal features (trend, volatility,
-   momentum, volume, market structure, VP levels, order flow with
-   provenance). Trailing heuristic labels (ADX, linear-regression R2, ATR
-   rank) are the training target. Models:
+Run the baseline arm without the optional forecast layer:
 
-   - `rule` — transparent baseline;
-   - `lightgbm` — multiclass classifier with sigmoid calibration fitted on
-     time-ordered inner folds only;
-   - `hmm` — Gaussian HMM trained by EM, states mapped to regime names
-     after fitting, forward filtering only.
+```bash
+.venv/bin/python compare_arms.py --arms A
+```
 
-   Low confidence returns `UNCERTAIN`, which means NO TRADE.
+Run the configured comparison with frozen data:
 
-3. **Strategy** — `strategy_engine` sets LONG/SHORT conditions, entry, stop,
-   take-profit, time exit and risk-based size. The regime only permits or
-   blocks. The decision includes a reason for every check.
+```bash
+.venv/bin/python compare_arms.py --arms A B C D --bars 1500
+```
 
-4. **Experiments** — `research_engine.run_research_experiment` compares:
+Arm availability depends on the installed optional packages and local forecast assets. Reports are written under `results/` and should be interpreted as research evidence only. The project documentation explicitly avoids making an edge or profit claim.
 
-   | Arm | Regime filter |
-   |---|---|
-   | A. baseline | none |
-   | B. rule | rule-based |
-   | C. lightgbm | LightGBM |
-   | D. hmm | HMM |
+## Run the execution service safely
 
-   All arms share data, folds, costs, slippage, sizing and risk limits.
-   Cost sensitivity: 0.00%, 0.14%, 0.30% round trip. Flat funding. A rule
-   that loses at zero cost is rejected. `holdout_frac` keeps the last part
-   of the data out of walk-forward tuning for one final check.
+Start the service in paper mode, which is the default:
 
-5. **Agent** — the research agent runs the 13-step workflow (data
-   availability, quality, experiment selection, dataset version, features,
-   training, walk-forward, backtests, analysis, history comparison,
-   weaknesses, recommendations, report) and stores the full record.
+```bash
+.venv/bin/python execution_service.py
+```
 
-## Cost model and claim rule
+The default bind address is `127.0.0.1:8787`. Check health without authentication:
 
-- 0.10% commission per side + 5 bps slippage per side = 0.30% round trip.
-- Flat funding 0.0001 per 8 hours; simplified margin.
-- Net PnL is in every trade. Equity reconciles with trade PnL.
-- No edge claim without: 100+ trades, 95% expectancy range above zero, the
-  same sign on both assets, and repetition across time. Win rate is not the
-  success metric.
+```bash
+curl http://127.0.0.1:8787/health
+```
 
-## Dashboard pages
+The service exposes read endpoints such as `/health`, `/state`, `/trades`, `/audit`, `/metrics`, and `/reconcile`. Mutating endpoints include `/orders`, `/mark`, `/close`, `/kill`, `/unlock`, and `/reconcile`; authenticated headers are required where documented in `execution_service.py`.
 
-1. **Overview** — simulated/paper balance, equity, PnL, drawdown, trades, current regime, strategy status.
-2. **Equity & Drawdown** — three separate views: **Backtest Comparison** (all strategy arms on the same data, metrics table, equity by arm, then one-arm details, underwater chart, monthly returns), **Paper Equity** (continuous equity from the Trading Runner snapshots, net return, max drawdown, open positions, model ID) and **Shadow Comparison** (champion arm vs challenger arm on the same forward bars, no orders: metrics, net PnL and expectancy deltas, model version/training date, edge proven YES/NO).
-3. **Regime Monitor** — current regime, probabilities, confidence, reasons, regime history, transitions, feature importance, HMM states, confusion matrix, market conditions, permitted strategies.
-4. **Strategy Performance** — net profit, profit factor, expectancy, win rate, drawdown, Sharpe, Sortino, holding time, cost sensitivity, by regime/symbol/timeframe.
-5. **Trade History** — entry/exit, direction, reasons, regime at entry, stop, target, size, gross PnL, fees, slippage, funding, net PnL, holding bars.
-6. **ML Lab** — choose arms, dates, folds, costs, holdout, risk; run training; inspect confusion matrix, feature importance, HMM states, experiment history; request model promotion (needs approval).
-7. **Agent Activity** — run the agent, see steps, findings, recommendations, full report, approvals, experiment history, audit trail.
-8. **Risk Monitor** — configured limits, current drawdown/exposure, execution-service state and kill switch, open paper trades.
+Paper-mode defaults include a maximum risk of `$50` per trade, a maximum position notional of `$500`, one open position, a `$100` daily loss limit, a 1% price-deviation limit, six orders per minute, 0.1% fee per side, and 5 bps adverse paper slippage. Review these values before any testnet use.
 
-All pages use stored results or the loaded dataset. Empty pages say so.
-Simulated results are labelled as simulated.
+### Testnet mode
 
-## Paper run and learning (v4.5)
+Testnet mode requires all of the following:
 
-The full architecture is in [ARCHITECTURE_DECISIONS.md](ARCHITECTURE_DECISIONS.md),
-[DATA_API_CONTRACTS.md](DATA_API_CONTRACTS.md) and [ENGINE_CONTRACT.md](ENGINE_CONTRACT.md).
+```bash
+export VPOFA_EXEC_MODE=testnet
+export VPOFA_EXEC_APPROVE_TESTNET=YES
+export VPOFA_API_KEY='your-binance-testnet-key'
+export VPOFA_API_SECRET='your-binance-testnet-secret'
+export VPOFA_EXCHANGE=binanceusdm
+.venv/bin/python execution_service.py
+```
 
-- **Execution Service** (paper only), ONE account-wide position slot, the
-  same cap as the runner: `VPOFA_EXEC_MAX_OPEN_POSITIONS=1
-  VPOFA_EXEC_MAX_POSITION_USD=10000 VPOFA_EXEC_MAX_RISK_USD=100` (risk per
-  trade is 1% of 10000 USD = 100 USD). The runner warns when an Execution
-  limit is below the strategy setting.
-- **Trading Runner** (separate process): `trading_runner.py --once --source auto`
-  or `--loop --source ccxt`. Default streams: BTC/USDT 1h, BTC/USDT 4h,
-  ETH/USDT 1h, ETH/USDT 4h. Decisions are made at bar close; paper orders
-  fill at the next bar close (the price visible when the cycle runs). The
-  backtest uses the same next-bar-close entry. The entry bar is not used
-  for stop/target. A signal needs 200 valid closed bars (default VP window).
-  The runner keeps one account risk state for all streams: default caps are
-  one open position for the whole account (`max_account_positions = 1`;
-  `max_open_positions` is only an alias) and 2% total open risk. Regime
-  only permits or blocks. After each cycle the runner saves one row to
-  `equity_snapshots` (Paper Equity chart).
-- **Shadow Mode**: `learning_jobs.py shadow <model_id> --by <admin> --role admin`
-  puts one candidate model next to the champion. The runner then evaluates
-  the champion arm and the challenger arm on the same forward bars, with
-  the same rule, capital, risk config and cost model, and sends **no order**
-  for the shadow arms. Trades are in `shadow_trades`; the dashboard shows
-  them in Equity & Drawdown -> Shadow Comparison. Starting Shadow Mode is
-  an admin action. It never changes the champion.
-- **Learning Jobs** (scheduled, outside the trading loop): `learning_jobs.py run`,
-  weekly with `deploy/vpofa-learning.timer` (see `deploy/README.md`).
-  Promotion needs: purged walk-forward gains over the rule baseline,
-  ECE <= 0.05 and <= 0.02 above the current model, at least 4 weeks of
-  paper trading, 30 closed trades per stream and 100 in total, shadow
-  evidence on forward bars (100 closed challenger shadow trades, 30
-  champion-arm shadow trades, higher net PnL and expectancy after costs),
-  and admin approval. `learning_jobs.py activate` needs an approved request
-  and an admin role. The job never changes the champion itself. Until every
-  gate passes, promotion stays blocked.
-- **No live trading.** See `how to run.txt` for the exact commands.
+Use Binance USDⓈ-M testnet symbols such as `BTC/USDT`. Never put real keys in the repository, README, `.env` files committed to Git, issue comments, or shell history. Live mode is not supported and is rejected by the service.
 
-## Safety and secrets
+## Environment configuration
 
-- **Live trading is disabled.** Paper and testnet orders go through
-  `execution_service.py`. Testnet needs `VPOFA_EXEC_APPROVE_TESTNET=YES`
-  and sandbox keys. The execution service enforces hard risk limits and a
-  kill switch. In testnet mode a trade row closes only after the exchange
-  confirms the protective stop/take-profit fill; candle high/low data
-  never closes a testnet row in the database.
-- Sensitive agent actions (production rule change, model deployment,
-  trading-account connection, live trading, real-money orders) need
-  explicit human approval. The agent creates a pending approval request and
-  refuses the action.
-- API keys come only from environment variables (`VPOFA_API_KEY`,
-  `VPOFA_API_SECRET`, `VPOFA_EXEC_TOKEN`). Never put keys in files or in
-  the UI. Withdrawal permission is never requested.
-- Models load only from `vpofa_models/` with a matching SHA-256 sidecar.
+Copy `.env.example` to a private deployment environment or export variables in the shell. The file is a reference only and contains no credentials. The execution service generates a local token in `data/execution_token.txt` when `VPOFA_EXEC_TOKEN` is not supplied; that file is ignored by Git.
 
-## Baseline evidence on real data (v4.6)
+Important variables include:
 
-`results/baseline_multi_year.json` holds the VP rule without ML on frozen
-Binance USDT-M data from 2021-01 to 2026-11 (5 years, 4 datasets, zero gaps):
+| Variable | Purpose | Safe default |
+| --- | --- | --- |
+| `VPOFA_EXEC_MODE` | `paper` or `testnet` | `paper` |
+| `VPOFA_EXEC_HOST` / `VPOFA_EXEC_PORT` | Bind address and port | `127.0.0.1` / `8787` |
+| `VPOFA_EXEC_TOKEN` | Client authentication token | Generated locally if absent |
+| `VPOFA_EXEC_ADMIN_TOKEN` | Admin/kill-switch authentication | Empty; set privately |
+| `VPOFA_DB_PATH` | Dashboard SQLite path | Project data directory |
+| `VPOFA_EXEC_DB` | Execution-service SQLite path | `data/execution.db` |
+| `VPOFA_EXEC_URL` | Dashboard execution-service URL | Unset |
+| `VPOFA_AUTO_EXECUTE` | Dashboard execution switch | Off unless `YES` |
+| `VPOFA_API_KEY` / `VPOFA_API_SECRET` | Testnet credentials | Unset |
 
-| Dataset | Bars | Trades (0 / 0.14 / 0.30%) | Net return (0 / 0.14 / 0.30%) |
-|---|---|---|---|
-| BTC/USDT 4h | 12,960 | 158 / 150 / 77 | -20.18% / -20.46% / -20.77% |
-| BTC/USDT 1h | 51,840 | 2,334 / 231 / 209 | +100.30% / -5.27% / -14.92% |
-| ETH/USDT 4h | 12,960 | 93 / 91 / 89 | -8.28% / -9.56% / -11.36% |
-| ETH/USDT 1h | 51,840 | 371 / 74 / 69 | +11.47% / -15.37% / -14.91% |
+## Limitations and safety boundaries
 
-Conclusion: the baseline rule shows **no edge after costs** on any of the
-four datasets. Positive zero-cost results on 1h do not survive realistic
-costs, and every 5-year run reaches the 20% drawdown halt. The sample is
-long, but a negative result is a fact about this rule, not a promise about
-other rules. Do not assume the baseline is profitable before training ML.
+- Backtests use modeled fees, slippage, and simplified funding/margin assumptions; they are not exchange fills.
+- Out-of-sample evidence depends on enough historical data, correct candle closure, and valid walk-forward splits.
+- Small trade counts produce noisy results and wide uncertainty; no performance conclusion should be drawn from a small sample.
+- The execution service is not a live trading system. It supports paper mode and a guarded Binance testnet path only.
+- Keep auto-execution disabled until the dashboard, service, reconciliation, protective orders, and testnet behavior have been independently checked.
+- Never commit API keys, secrets, databases, generated model files, or local execution tokens.
 
-## Data warnings and limits
-
-- Order flow from OHLCV is an estimate (`OHLCV_PROXY`), not real order flow.
-  When Binance `taker_buy_volume` is present and valid, buy/sell volume is
-  `TRADE_DERIVED`.
-- Data validation reports errors and warnings; it does not silently repair
-  data. Gaps are not filled.
-- Weaknesses and limits of the strategy and backtest are listed in
-  `STRATEGY_SPEC.md` sections 3 and 10.
+See `CODE_REVIEW.md`, `V4.3.1_FIX_PLAN.md`, and `KRONOS_INTEGRATION.md` for the supplied technical review and research notes.

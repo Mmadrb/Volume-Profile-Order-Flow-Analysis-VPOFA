@@ -1,0 +1,326 @@
+{
+  "created_at": "2026-12-27T08:00:50+00:00",
+  "code_sha256": "9b10491d10574d4e8a7b0e163b1d48fbe90325c31668944b816ce3cb67f7e078",
+  "timeframe": "4h",
+  "config": {
+    "return_windows": [
+      1,
+      3,
+      5,
+      10,
+      20
+    ],
+    "vol_windows": [
+      5,
+      20
+    ],
+    "cvd_slope_windows": [
+      3,
+      10
+    ],
+    "of_lookback": 5,
+    "rsi_period": 14,
+    "bb_period": 20,
+    "bb_std": 2.0,
+    "label_horizon": 10,
+    "label_type": "tp_hit",
+    "sl_atr_mult": 1.5,
+    "tp_atr_mult": 2.5,
+    "direction_threshold": 0.002,
+    "transaction_cost": 0.0005,
+    "neutral_threshold": 0.3,
+    "adaptive_neutral": true,
+    "slippage_factor": 0.005,
+    "use_smoothed_atr": true,
+    "atr_smooth_period": 10,
+    "vp_window_bars": 200,
+    "n_folds": 5,
+    "embargo_bars": 10,
+    "min_train_bars": 200,
+    "min_test_bars": 50,
+    "n_estimators": 400,
+    "learning_rate": 0.05,
+    "max_depth": 5,
+    "num_leaves": 31,
+    "min_child_samples": 20,
+    "subsample": 0.8,
+    "colsample_bytree": 0.8,
+    "reg_alpha": 0.1,
+    "reg_lambda": 0.1,
+    "early_stopping_rounds": 50,
+    "use_optuna": false,
+    "optuna_trials": 30,
+    "optuna_folds": 2,
+    "min_ml_score": 0.55,
+    "score_to_size": {
+      "0.8": 1.0,
+      "0.65": 0.75,
+      "0.55": 0.5
+    },
+    "use_kelly": false,
+    "kelly_min_trades": 20,
+    "use_adaptive_threshold": false,
+    "adaptive_lookback": 20,
+    "adaptive_min_score": 0.55,
+    "adaptive_max_score": 0.8,
+    "rolling_ic_window": 50,
+    "adwin_delta": 0.002,
+    "use_bonferroni": false,
+    "drift_psi_threshold": 0.2,
+    "shap_prune_threshold": 0.001,
+    "model_dir": "vpofa_models",
+    "use_meta_labeling": false,
+    "meta_label_threshold": 0.5,
+    "use_kronos": false,
+    "kronos_use_features": true,
+    "kronos_use_gate": true,
+    "kronos_model": "NeoQuasar/Kronos-mini",
+    "kronos_lookback": 400,
+    "kronos_pred_len": 10,
+    "kronos_sample_count": 8,
+    "kronos_temperature": 1.0,
+    "kronos_top_p": 0.9,
+    "kronos_required": true,
+    "kronos_min_expected_move_atr": 0.1,
+    "kronos_min_edge": 0.1,
+    "kronos_min_up_prob": 0.55,
+    "kronos_max_uncertainty_pct": 5.0,
+    "kronos_size_scaling": true,
+    "kronos_min_size_factor": 0.25,
+    "use_ensemble": false,
+    "ensemble_models": [
+      "lightgbm",
+      "catboost",
+      "xgboost"
+    ],
+    "ensemble_weight_method": "ic",
+    "use_multi_tf": false,
+    "multi_tf_timeframes": [
+      "5m",
+      "15m",
+      "1h"
+    ],
+    "max_portfolio_risk_pct": 2.0,
+    "var_confidence": 0.95,
+    "correlation_lookback": 50,
+    "use_online_learning": false,
+    "online_refit_bars": 100,
+    "use_autoencoder": false,
+    "ae_latent_dim": 10,
+    "ae_epochs": 50,
+    "use_regime_models": false,
+    "backtest_commission": 0.001,
+    "backtest_slippage_bps": 5,
+    "backtest_funding_rate": 0.0001,
+    "use_real_lob": false,
+    "lob_ws_url": "wss://stream.binance.com:9443/ws",
+    "lob_depth_levels": 20,
+    "use_prometheus": false,
+    "prometheus_port": 8000
+  },
+  "data": [
+    {
+      "symbol": "BTCUSDT",
+      "data_sha256": "6fcda5ed01833770aa2326f72d47d45998b3a18cc864b0895a9bd0febcf831c5",
+      "bars": 8580,
+      "from": "2023-01-01 00:00:00",
+      "to": "2026-11-30 20:00:00"
+    },
+    {
+      "symbol": "ETHUSDT",
+      "data_sha256": "a7f4111a6043c3b64df656f3bdb4c4766abbb4eb109ea88f06dd317baef85536",
+      "bars": 8580,
+      "from": "2023-01-01 00:00:00",
+      "to": "2026-11-30 20:00:00"
+    }
+  ],
+  "forecast": {},
+  "arms": {
+    "A": {
+      "pooled": {
+        "trades": 76,
+        "long": 29,
+        "short": 47,
+        "win_rate": 0.3553,
+        "win_rate_ci": [
+          0.2613,
+          0.4638
+        ],
+        "expectancy_net_pct": -0.2216,
+        "expectancy_ci": [
+          -0.6717,
+          0.3258
+        ],
+        "expectancy_r": -0.165,
+        "profit_factor": 0.815,
+        "avg_bars": 5.8
+      },
+      "verdict": "not enough data (76 trades, need 100)",
+      "symbols": {
+        "BTCUSDT": {
+          "trades": 17,
+          "long": 3,
+          "short": 14,
+          "win_rate": 0.4118,
+          "win_rate_ci": [
+            0.2,
+            0.6667
+          ],
+          "expectancy_net_pct": 0.1488,
+          "expectancy_ci": [
+            -0.6501,
+            1.1881
+          ],
+          "expectancy_r": -0.0144,
+          "profit_factor": 1.185,
+          "avg_bars": 6.1,
+          "scan_while_flat": {
+            "bars": 8161,
+            "signals": 3032,
+            "approved": 17,
+            "rejects": {
+              "ml_score_low": 3015
+            }
+          },
+          "oos_bars": 8265,
+          "trades_per_1000_bars": 2.1,
+          "exposure": 0.013,
+          "return_pct": 1.19,
+          "max_dd_pct": 1.84,
+          "sharpe_realized": 0.16,
+          "model_accuracy": 0.5324,
+          "model_ic": -0.0105
+        },
+        "ETHUSDT": {
+          "trades": 59,
+          "long": 26,
+          "short": 33,
+          "win_rate": 0.339,
+          "win_rate_ci": [
+            0.2344,
+            0.451
+          ],
+          "expectancy_net_pct": -0.3283,
+          "expectancy_ci": [
+            -0.8928,
+            0.2797
+          ],
+          "expectancy_r": -0.2084,
+          "profit_factor": 0.75,
+          "avg_bars": 5.7,
+          "scan_while_flat": {
+            "bars": 7926,
+            "signals": 3270,
+            "approved": 59,
+            "rejects": {
+              "ml_score_low": 3211
+            }
+          },
+          "oos_bars": 8265,
+          "trades_per_1000_bars": 7.1,
+          "exposure": 0.041,
+          "return_pct": -9.64,
+          "max_dd_pct": 13.24,
+          "sharpe_realized": -0.52,
+          "model_accuracy": 0.5821,
+          "model_ic": -0.0229
+        }
+      },
+      "halves": {
+        "first": {
+          "trades": 23,
+          "long": 5,
+          "short": 18,
+          "win_rate": 0.4348,
+          "win_rate_ci": [
+            0.2414,
+            0.65
+          ],
+          "expectancy_net_pct": 0.2908,
+          "expectancy_ci": [
+            -0.6051,
+            1.3888
+          ],
+          "expectancy_r": 0.0697,
+          "profit_factor": 1.31,
+          "avg_bars": 6.0
+        },
+        "second": {
+          "trades": 53,
+          "long": 24,
+          "short": 29,
+          "win_rate": 0.3208,
+          "win_rate_ci": [
+            0.2045,
+            0.4364
+          ],
+          "expectancy_net_pct": -0.4439,
+          "expectancy_ci": [
+            -1.0875,
+            0.1693
+          ],
+          "expectancy_r": -0.2669,
+          "profit_factor": 0.662,
+          "avg_bars": 5.8
+        }
+      },
+      "cost_sensitivity": {
+        "0.20": {
+          "trades": 76,
+          "long": 29,
+          "short": 47,
+          "win_rate": 0.3553,
+          "win_rate_ci": [
+            0.2613,
+            0.4638
+          ],
+          "expectancy_net_pct": -0.1216,
+          "expectancy_ci": [
+            -0.5717,
+            0.4256
+          ],
+          "expectancy_r": -0.0929,
+          "profit_factor": 0.893,
+          "avg_bars": 5.8
+        },
+        "0.30": {
+          "trades": 76,
+          "long": 29,
+          "short": 47,
+          "win_rate": 0.3553,
+          "win_rate_ci": [
+            0.2613,
+            0.4638
+          ],
+          "expectancy_net_pct": -0.2216,
+          "expectancy_ci": [
+            -0.6717,
+            0.3258
+          ],
+          "expectancy_r": -0.165,
+          "profit_factor": 0.815,
+          "avg_bars": 5.8
+        },
+        "0.50": {
+          "trades": 76,
+          "long": 29,
+          "short": 47,
+          "win_rate": 0.3553,
+          "win_rate_ci": [
+            0.2613,
+            0.4638
+          ],
+          "expectancy_net_pct": -0.4215,
+          "expectancy_ci": [
+            -0.8718,
+            0.1263
+          ],
+          "expectancy_r": -0.3092,
+          "profit_factor": 0.683,
+          "avg_bars": 5.8
+        }
+      }
+    }
+  },
+  "differences": {}
+}

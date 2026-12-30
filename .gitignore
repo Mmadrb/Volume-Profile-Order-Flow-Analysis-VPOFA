@@ -1,27 +1,31 @@
-# Runtime data and secrets
-data/
+# Python environments and caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Runtime databases, logs, and execution credentials
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
+*.log
+data/execution_token.txt
 execution_token.txt
 .streamlit/secrets.toml
-
-# Saved models (rebuild with training)
-vpofa_models/*.joblib
-vpofa_models/*.pkl
-vpofa_models/regime/
-
-# Python cache
-__pycache__/
-*.pyc
-.pytest_cache/
-
-# Local environments, generated output, logs, and secrets
-.venv/
-venv/
 .env
 .env.*
 !.env.example
-*.log
-vpofa_models/
-.streamlit/secrets.toml
+
+# Locally trained or downloaded model artifacts
+vpofa_models/*.joblib
+vpofa_models/*.pkl
+*.safetensors
+*.pt
+*.pth
+
+# Keep the supplied data/ and results/ directories tracked.
+# Add future private or very large runtime exports explicitly to this file.

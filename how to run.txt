@@ -1,62 +1,88 @@
-VPOFA v4.6 — how to run
+VPOFA run guide
+===============
 
-Run these commands from the repository root.
+Run all commands from the repository root.
 
-1. Install:
-   python3 -m venv .venv
-   .venv/bin/python -m pip install --upgrade pip
-   .venv/bin/python -m pip install -r requirements-dev.txt
+1. Create an isolated Python environment
 
-2. Tests (full suite, includes the dashboard tests):
-   .venv/bin/python -m pytest tests -q
+    python3 -m venv .venv
+    .venv/bin/python -m pip install --upgrade pip
+    .venv/bin/pip install -r requirements-dev.txt
 
-3. Dashboard:
-   .venv/bin/python -m streamlit run ml_dashboard.py
-   Equity & Drawdown has three tabs: Backtest Comparison, Paper Equity,
-   Shadow Comparison.
+Optional Kronos forecast support (CPU installation):
 
-4. Baseline backtest on real frozen data (VP rule, no ML; data is not shipped):
-   .venv/bin/python fetch_binance_data.py --symbols BTCUSDT ETHUSDT \
-       --timeframe 4h --start 2021-01 --end 2026-11
-   .venv/bin/python fetch_binance_data.py --symbols BTCUSDT ETHUSDT \
-       --timeframe 1h --start 2021-01 --end 2026-11
-   .venv/bin/python run_baseline_backtest.py --symbols BTCUSDT ETHUSDT \
-       --timeframes 4h 1h --start 2021-01 --end 2026-11 \
-       --out results/baseline_multi_year.json
+    .venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
+    .venv/bin/pip install -r requirements-kronos.txt
 
-5. Paper run (four streams: BTC/USDT 1h, 4h; ETH/USDT 1h, 4h; NO live orders).
-   ONE account-wide position slot: the Execution Service cap must match
-   StrategyRiskConfig.max_account_positions=1. Risk per trade is 1% of
-   10000 USD = 100 USD, so the risk cap is 100 USD.
+2. Run the offline test suite
 
-   Terminal A — Execution Service (paper only):
-     VPOFA_EXEC_MODE=paper VPOFA_EXEC_MAX_OPEN_POSITIONS=1 \
-     VPOFA_EXEC_MAX_POSITION_USD=10000 VPOFA_EXEC_MAX_RISK_USD=100 \
-     VPOFA_EXEC_MAX_ORDERS_PER_MIN=30 VPOFA_EXEC_SYMBOLS="BTC/USDT,ETH/USDT" \
-     .venv/bin/python execution_service.py
+    .venv/bin/python -m pytest tests -q
 
-   Terminal B — Trading Runner (one cycle, or 24/7 loop):
-     .venv/bin/python trading_runner.py --once --source auto
-     .venv/bin/python trading_runner.py --loop --source ccxt
-   The runner warns when an Execution limit is below the strategy setting.
-   It writes one equity snapshot (equity_snapshots) after each cycle.
+The tests use temporary databases and fake exchanges/predictors. They do not place live orders.
 
-6. Learning Jobs (scheduled, separate from the runner; never promotes itself):
-     .venv/bin/python learning_jobs.py run --source auto
-     .venv/bin/python learning_jobs.py paper-status
-     .venv/bin/python learning_jobs.py shadow <model_id> --by owner --role owner
-     .venv/bin/python learning_jobs.py activate <request_id> --by owner --role owner
-   Admin approval happens in the dashboard (Agent Activity) before activate.
-   shadow <model_id> is an admin action. It starts Shadow Mode: the runner
-   evaluates the champion arm and the challenger arm on the same forward
-   bars, with the same rule, capital, risk config and cost model. No order
-   is sent for the shadow arms. Promotion needs 100 closed challenger shadow
-   trades, 30 closed champion-arm shadow trades, higher net PnL and higher
-   expectancy after costs, plus the paper minimums.
+3. Start the Streamlit dashboard
 
-7. Weekly training schedule (systemd timer):
-   See deploy/README.md and deploy/vpofa-learning.service / .timer.
+    .venv/bin/python -m streamlit run ml_dashboard.py
 
-Contracts and decisions:
-  ENGINE_CONTRACT.md, ARCHITECTURE_DECISIONS.md, DATA_API_CONTRACTS.md
-  STRATEGY_SPEC.md, AUDIT.md
+Open the local URL printed by Streamlit. Automatic execution is disabled by default. Set VPOFA_DB_PATH if the dashboard database should live somewhere other than its normal project data location.
+
+4. Download or refresh frozen Binance data
+
+    .venv/bin/python fetch_binance_data.py --symbols BTCUSDT ETHUSDT --timeframe 4h --start 2024-01
+
+The downloader writes monthly files, manifests, and checksums below data/binance/. The supplied archive already includes frozen data and research results; do not delete them unless you intentionally want a clean data rebuild.
+
+5. Compare research arms
+
+Baseline arm, without optional Kronos dependencies:
+
+    .venv/bin/python compare_arms.py --arms A
+
+Full configured comparison, when the optional forecast stack and assets are available:
+
+    .venv/bin/python compare_arms.py --arms A B C D --bars 1500
+
+Reports are written to results/. They are research outputs, not trading recommendations or profit evidence.
+
+6. Start the execution service in paper mode
+
+Paper mode is the default and must be used first:
+
+    .venv/bin/python execution_service.py
+
+The service binds to 127.0.0.1:8787 by default. In another terminal, check the read-only health endpoint:
+
+    curl http://127.0.0.1:8787/health
+
+Use VPOFA_EXEC_HOST and VPOFA_EXEC_PORT to change the local bind address and port. Use VPOFA_EXEC_DB for a separate SQLite file. The service rejects live mode; its supported modes are paper and guarded Binance USDⓈ-M testnet.
+
+7. Optional testnet configuration
+
+Never commit credentials. Export them only in a private shell or deployment secret store:
+
+    export VPOFA_EXEC_MODE=testnet
+    export VPOFA_EXEC_APPROVE_TESTNET=YES
+    export VPOFA_API_KEY='your-binance-testnet-key'
+    export VPOFA_API_SECRET='your-binance-testnet-secret'
+    export VPOFA_EXCHANGE=binanceusdm
+    .venv/bin/python execution_service.py
+
+Use testnet symbols such as BTC/USDT. Testnet is not live trading, but it still needs independent review of keys, limits, order behavior, protective orders, reconciliation, and the kill switch. Keep VPOFA_AUTO_EXECUTE unset or disabled until paper and testnet checks are complete.
+
+8. Useful environment variables
+
+    VPOFA_EXEC_MODE=paper              paper or testnet; live is rejected
+    VPOFA_EXEC_HOST=127.0.0.1          local bind address
+    VPOFA_EXEC_PORT=8787               local service port
+    VPOFA_EXEC_TOKEN=                  private client token; generated if absent
+    VPOFA_EXEC_ADMIN_TOKEN=            private admin/kill-switch token
+    VPOFA_EXEC_DB=data/execution.db    execution SQLite path
+    VPOFA_DB_PATH=                     dashboard SQLite path
+    VPOFA_EXEC_URL=                    dashboard execution-service URL
+    VPOFA_AUTO_EXECUTE=                leave unset/off by default
+
+See .env.example for placeholder-only configuration. See README.md, execution_service.py, CODE_REVIEW.md, and KRONOS_INTEGRATION.md for details.
+
+9. Clean up local runtime files
+
+Do not commit .venv/, SQLite databases, execution tokens, model binaries, caches, API keys, or secrets. The supplied data/ and results/ directories are intentionally retained and tracked as project inputs and outputs.

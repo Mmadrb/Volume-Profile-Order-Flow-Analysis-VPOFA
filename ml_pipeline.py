@@ -1,13 +1,16 @@
 """
-VPOFA ML Pipeline — v4.4.0
+VPOFA ML Pipeline — v4.3.1
 ==========================
-v4.4: removes the external forecast layer. One shared decision function
-for live and backtest, net PnL, no test-fold leakage, grouped drift PSI.
+v4.3 adds optional Kronos foundation-model forecast features and a
+cost-aware decision layer (see kronos_engine.py, decision_engine.py).
+With use_kronos=False (default) the pipeline behaves as in v4.2.
+v4.3.1: one shared decision function for live and backtest, net PnL,
+no test-fold leakage, fail-closed Kronos data, grouped drift PSI.
 
 Major changes from v3.0:
 
 IMMEDIATE:
-  - Shared cost settings (cost_settings): labels, backtest and the decision gate
+  - Shared cost settings (cost_settings): labels, backtest, Kronos evaluation, gate
   - Smoothed ATR (10-period SMA) for stop/target distances
   - Kelly minimum raised to 20 closed trades
   - Correlation size reduction: 1/sqrt(n) for grouped signals
@@ -59,6 +62,9 @@ import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr, norm
 
+# v4.3: Kronos forecast feature names (kronos_engine does not import this module).
+from kronos_engine import KRONOS_FEATURES
+
 # FIX 4.1: Targeted suppression only — never silence all warnings globally.
 # Global "ignore" hides LightGBM convergence failures, sklearn leakage
 # heuristics, and pandas index-alignment warnings that are all actionable.
@@ -70,7 +76,7 @@ log = logging.getLogger("vpofa.ml")
 # ─────────────────────────────────────────────────────────────────────────────
 # VERSION
 # ─────────────────────────────────────────────────────────────────────────────
-MODEL_VERSION = "4.4.0"
+MODEL_VERSION = "4.3.2"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # DEPENDENCY MANAGEMENT
@@ -89,7 +95,7 @@ def _try_import(module_name: str) -> tuple[Any, bool]:
 def check_dependencies() -> dict[str, bool]:
     results: dict[str, bool] = {}
     for pkg in ("lightgbm", "sklearn", "shap", "optuna", "joblib",
-                "catboost", "xgboost", "torch", "websocket",
+                "catboost", "xgboost", "torch", "huggingface_hub", "websocket",
                 "prometheus_client", "river"):
         _, ok = _try_import(pkg)
         results[pkg] = ok
@@ -192,6 +198,26 @@ class MLConfig:
     # Meta-labeling
     use_meta_labeling: bool    = False
     meta_label_threshold: float = 0.5
+
+    # v4.3: Kronos foundation-model forecast features and decision gate
+    use_kronos: bool           = False
+    # v4.3.1: split features and gate so the A/B/C/D arms can run separately.
+    # Both default True: with use_kronos=True the v4.3 behaviour is kept.
+    kronos_use_features: bool  = True
+    kronos_use_gate: bool      = True
+    kronos_model: str          = "NeoQuasar/Kronos-mini"
+    kronos_lookback: int       = 400
+    kronos_pred_len: int       = 10
+    kronos_sample_count: int   = 8       # v4.3.1: < 8 gives no usable path share
+    kronos_temperature: float  = 1.0
+    kronos_top_p: float        = 0.9
+    kronos_required: bool      = True        # when use_kronos: no forecast -> NO_TRADE
+    kronos_min_expected_move_atr: float = 0.10   # floor in ATR units (cost floor also applies)
+    kronos_min_edge: float     = 0.10        # min |expected return| / uncertainty
+    kronos_min_up_prob: float  = 0.55        # min probability in the trade direction
+    kronos_max_uncertainty_pct: float = 5.0  # max forecast uncertainty (% of price)
+    kronos_size_scaling: bool  = True
+    kronos_min_size_factor: float = 0.25
 
     # v4.0: Ensemble
     use_ensemble: bool         = False
@@ -302,6 +328,7 @@ FEATURE_GROUPS: dict[str, list[str]] = {
         "mtf_trend_5m", "mtf_trend_15m", "mtf_trend_1h",
         "mtf_rsi_5m", "mtf_rsi_15m", "mtf_rsi_1h",
     ],
+    "kronos": list(KRONOS_FEATURES),   # v4.3: Kronos foundation-model forecast features
     "latent": [],    # v4.0: Autoencoder latent features (dynamic)
 }
 
@@ -691,11 +718,6 @@ def _vp_dict_from_arrays(
         else:
             break
     hvn_idx, _ = find_peaks(profile, height=np.percentile(profile, 60), distance=3)
-    # Strongest HVNs first (by profile volume), not by price position. The
-    # signal rule takes the first three, so they must be the three strongest.
-    hvn_idx = np.asarray(hvn_idx, dtype=int)
-    if len(hvn_idx) > 1:
-        hvn_idx = hvn_idx[np.argsort(profile[hvn_idx])[::-1]]
     hvz_mask   = profile >= np.percentile(profile, 90)
     return dict(
         centers=centers, profile=profile, poc=poc,
@@ -1054,6 +1076,83 @@ def compute_smoothed_atr(df: pd.DataFrame, period: int = 14, smooth: int = 10) -
 # FEATURE ENGINEERING — single bar
 # ─────────────────────────────────────────────────────────────────────────────
 
+def compute_order_flow(df: pd.DataFrame, timeframe: str = "5m") -> pd.DataFrame:
+    """Add the order-flow, ATR, VWAP and divergence columns to OHLCV bars."""
+    df  = df.copy()
+    rng = (df["high"] - df["low"]).replace(0, 1e-9)
+    df["buy_vol"]  = (df["close"] - df["low"])  / rng * df["volume"]
+    df["sell_vol"] = (df["high"]  - df["close"]) / rng * df["volume"]
+    df["delta"]    = df["buy_vol"] - df["sell_vol"]
+    df["cvd"]      = df["delta"].cumsum()
+    df["imb_ratio"] = (
+        df["buy_vol"] / df["sell_vol"].replace(0, 1e-9)
+    ).clip(0, 10)
+
+    hl  = df["high"] - df["low"]
+    hcp = (df["high"] - df["close"].shift()).abs()
+    lcp = (df["low"]  - df["close"].shift()).abs()
+    df["atr"] = (
+        pd.concat([hl, hcp, lcp], axis=1).max(axis=1).rolling(14).mean()
+    )
+    df["atr_smoothed"] = compute_smoothed_atr(df, period=14, smooth=10)
+
+    typ = (df["high"] + df["low"] + df["close"]) / 3
+    _bars_per_session = {"5m": 288, "15m": 96, "1h": 24, "4h": 6, "1d": 1}
+    session_bars      = _bars_per_session.get(timeframe, 96)
+
+    if session_bars == 1 or timeframe == "1d":
+        df["vwap"]    = typ
+        df["vwap_sd"] = pd.Series(0.0, index=df.index)
+    else:
+        session_id     = np.arange(len(df)) // session_bars
+        session_series = pd.Series(session_id, index=df.index)
+        typ_vol        = typ * df["volume"]
+        df["vwap"]     = (
+            typ_vol.groupby(session_series).cumsum()
+            / df["volume"].groupby(session_series).cumsum().replace(0, np.nan)
+        )
+        cum_tv2       = (
+            (typ ** 2) * df["volume"]
+        ).groupby(session_series).cumsum()
+        cum_v         = df["volume"].groupby(session_series).cumsum()
+        df["vwap_sd"] = (
+            (cum_tv2 / cum_v) - df["vwap"] ** 2
+        ).clip(lower=0).pow(0.5)
+
+    df["ma20"] = df["close"].rolling(20).mean()
+    df["ma50"] = df["close"].rolling(50).mean()
+
+    dpc     = df["close"].pct_change().abs() * 100
+    avg_dpc = dpc.rolling(20).mean()
+    df["absorption"]      = (
+        (df["delta"].abs() / df["volume"] > 0.25) & (dpc < avg_dpc * 0.5)
+    )
+    df["stk_bid"] = (
+        (df["imb_ratio"] > 3)
+        & (df["imb_ratio"].shift(1) > 3)
+        & (df["imb_ratio"].shift(2) > 3)
+    )
+    df["stk_ask"] = (
+        (df["imb_ratio"] < 0.33)
+        & (df["imb_ratio"].shift(1) < 0.33)
+        & (df["imb_ratio"].shift(2) < 0.33)
+    )
+
+    w = 15
+    df["bull_div"] = (
+        (df["close"] == df["close"].rolling(w).min())
+        & (df["cvd"] > df["cvd"].rolling(w).min())
+    )
+    df["bear_div"] = (
+        (df["close"] == df["close"].rolling(w).max())
+        & (df["cvd"] < df["cvd"].rolling(w).max())
+    )
+    df["delta_shift_up"]   = (df["delta"] > 0) & (df["delta"].shift(1) < 0)
+    df["delta_shift_down"] = (df["delta"] < 0) & (df["delta"].shift(1) > 0)
+
+    return df.dropna(subset=["open", "high", "low", "close", "volume"])
+
+
 def engineer_features(
     df: pd.DataFrame,
     vp: dict,
@@ -1061,6 +1160,7 @@ def engineer_features(
     cfg: MLConfig = ML_CFG,
     lob_feed: Optional[BinanceLOBFeed] = None,
     multi_tf_data: Optional[dict[str, pd.DataFrame]] = None,
+    kronos_features: Optional[dict] = None,
 ) -> dict[str, float]:
     """
     Compute one feature vector for df.iloc[-1].
@@ -1303,6 +1403,11 @@ def engineer_features(
         if fname not in feat:
             feat[fname] = np.nan
 
+    # ── v4.3: Kronos forecast features (current bar forecast, past data only)
+    for fname in KRONOS_FEATURES:
+        val = kronos_features.get(fname, np.nan) if kronos_features else np.nan
+        feat[fname] = _to_float(val)
+
     # ── Latent features placeholder (populated by autoencoder) ────────────
     for fname in FEATURE_GROUPS.get("latent", []):
         feat[fname] = np.nan
@@ -1319,6 +1424,7 @@ def build_feature_matrix(
     vp: Optional[dict] = None,
     cfg: MLConfig = ML_CFG,
     step: int = 1,
+    kronos_df: Optional[pd.DataFrame] = None,
 ) -> pd.DataFrame:
     """Compute feature vectors for every bar.
 
@@ -1482,6 +1588,19 @@ def build_feature_matrix(
         for fname in FEATURE_GROUPS.get(group, []):
             res[fname] = np.nan
 
+    # v4.3: Kronos forecast features come from a precomputed, causal matrix
+    # (kronos_engine.build_kronos_feature_matrix). Without it they stay NaN.
+    if kronos_df is not None and len(kronos_df) > 0:
+        k_aligned = kronos_df.reindex(df.index)
+        for fname in KRONOS_FEATURES:
+            res[fname] = (
+                pd.to_numeric(k_aligned[fname], errors="coerce")
+                if fname in k_aligned.columns else np.nan
+            )
+    else:
+        for fname in KRONOS_FEATURES:
+            res[fname] = np.nan
+
     # FIX 3.2: Replace O(n) scalar iloc loop with vectorised comparisons.
     # FIX 1.2: Use exact equality for regime labels. The original loop used
     #   state_series.iloc[i] = "TRENDING_UP" inside a Python for-loop,
@@ -1621,7 +1740,7 @@ def generate_labels(
     y_return    = np.full(n, np.nan)
     y_valid     = np.zeros(n, dtype=bool)
 
-    # shared cost settings (same numbers as the backtest and the gate)
+    # v4.3: shared cost settings (same numbers as backtest, Kronos evaluation, gate)
     _costs = cost_settings(cfg)
     tc = _costs["round_trip_cost"]
     slip_per_side = _costs["slippage_per_side"]
@@ -1729,6 +1848,15 @@ class FoldResult:
     best_iteration:  int = 0
     feature_importances: dict[str, float] = field(default_factory=dict)
     regime:          str = ""   # v4.0: regime label for this fold
+
+
+def effective_embargo(cfg: MLConfig) -> int:
+    """Gap before each test fold: never shorter than the label horizon (v4.3.2).
+
+    A label looks ``label_horizon`` bars ahead, so a shorter gap would let
+    training labels use prices from the test fold.
+    """
+    return max(int(cfg.embargo_bars), int(cfg.label_horizon))
 
 
 def purged_walk_forward_splits(
@@ -1942,6 +2070,7 @@ class TrainedModel:
                     "n_features": len(self.feature_names), "refit_count": self.refit_count,
                     "ensemble": list(self.ensemble_models.keys()),
                     "regime_models": list(self.regime_models.keys()),
+                    "kronos_features": any(f in self.feature_names for f in KRONOS_FEATURES),
                     "sha256": file_hash,
                 }, fh, indent=2)
         except OSError as exc:
@@ -2211,16 +2340,30 @@ def train_model(
     y_v = y_a.loc[valid, y_col].values.astype(float)
     y_ret_v = y_a.loc[valid, "y_return"].values
     mask = ~np.isnan(y_v); X_c = X_v[mask]; y_c = y_v[mask]; y_ret_c = y_ret_v[mask]
+    use_kronos_features = bool(cfg.use_kronos and getattr(cfg, "kronos_use_features", True))
+    if cfg.use_kronos and not use_kronos_features:
+        # v4.3.1: gate-only arm (B). Kronos columns are not model inputs.
+        drop_cols = [c for c in KRONOS_FEATURES if c in X_c.columns]
+        if drop_cols:
+            X_c = X_c.drop(columns=drop_cols)
     if feature_subset:
         valid_cols = [f for f in feature_subset if f in X_c.columns]
         X_c = X_c[valid_cols] if valid_cols else X_c
+    if use_kronos_features:
+        # v4.3.1 (H7): fail closed. No silent training without Kronos values.
+        missing_k = [f for f in KRONOS_FEATURES if f not in X_c.columns]
+        if missing_k:
+            return _empty(f"Kronos feature matrix is missing columns: {missing_k}", len(X_c))
+        if X_c[KRONOS_FEATURES].isna().all().all():
+            return _empty("Kronos feature matrix is empty (all Kronos values are NaN)", len(X_c))
     if len(X_c) < cfg.min_train_bars: return _empty(f"Insufficient data: {len(X_c)} bars", len(X_c))
 
-    splits = purged_walk_forward_splits(len(X_c), cfg.n_folds, cfg.embargo_bars, cfg.min_train_bars, cfg.min_test_bars)
+    embargo = effective_embargo(cfg)
+    splits = purged_walk_forward_splits(len(X_c), cfg.n_folds, embargo, cfg.min_train_bars, cfg.min_test_bars)
     if not splits:
         # v4.1: Tell the user how much data is needed instead of a bare failure.
         need_candles = (55 + int(cfg.label_horizon) + int(cfg.min_train_bars)
-                        + int(cfg.n_folds) * (int(cfg.min_test_bars) + int(cfg.embargo_bars)))
+                        + int(cfg.n_folds) * (int(cfg.min_test_bars) + embargo))
         return _empty(
             f"Not enough data for walk-forward splits: {len(X_c)} usable bars after warm-up "
             f"and label horizon. With {cfg.n_folds} folds and {cfg.min_test_bars} test bars "
@@ -2245,7 +2388,9 @@ def train_model(
         if ae_ok:
             log.info("Training autoencoder (latent_dim=%d, epochs=%d)…", cfg.ae_latent_dim, cfg.ae_epochs)
             autoencoder = FeatureAutoencoder(len(feature_names), cfg.ae_latent_dim)
-            autoencoder.train(X_c.tail(1000), epochs=cfg.ae_epochs)
+            # v4.3.2 (C6): fit on the first training fold only, so no test
+            # fold influences the encoding.
+            autoencoder.train(X_c.iloc[splits[0][0]].tail(1000), epochs=cfg.ae_epochs)
             if autoencoder.is_trained:
                 X_ae = autoencoder.encode(X_c)
                 # Update feature names to latent
@@ -2341,16 +2486,17 @@ def train_model(
         log.info("Fold %d: acc=%.3f f1=%.3f IC=%.4f regime=%s", k, m["accuracy"], m["f1"], m["ic"], regime)
 
         # FIX 2.3: Evaluate ensemble base-learners on every fold's test set
-        if cfg.use_ensemble:
-            y_tr_b_ens = y_tr_b; y_te_b_ens = y_te_b
+        # v4.3.2 (C6): early stopping uses the inner validation slice.
+        if cfg.use_ensemble and inner is not None:
+            y_te_b_ens = y_te_b
             for model_name in cfg.ensemble_models:
                 if model_name == "lightgbm":
                     continue
                 if model_name == "catboost":
                     # FIX 4.4: Use per-fold seed for ensemble diversity
-                    mdl_ens = _train_catboost(X_tr, y_tr_b_ens, X_te, y_te_b_ens, cfg, seed=42 + k)
+                    mdl_ens = _train_catboost(X_fit, y_fit_b, X_val, y_val_b, cfg, seed=42 + k)
                 elif model_name == "xgboost":
-                    mdl_ens = _train_xgboost(X_tr, y_tr_b_ens, X_te, y_te_b_ens, cfg, seed=42 + k)
+                    mdl_ens = _train_xgboost(X_fit, y_fit_b, X_val, y_val_b, cfg, seed=42 + k)
                 else:
                     mdl_ens = None
                 if mdl_ens is not None:
@@ -2397,11 +2543,10 @@ def train_model(
         for model_name in cfg.ensemble_models:
             if model_name == "lightgbm":
                 continue
-            # Train on full data for inference (same n as final LightGBM)
-            X_tr_full = X_c.iloc[splits[0][0]]   # first fold train for validation
-            X_te_full = X_c.iloc[splits[0][1]]
-            y_tr_full = (y_c[splits[0][0]] > 0).astype(int) if not is_regression else y_c[splits[0][0]]
-            y_te_full = (y_c[splits[0][1]] > 0).astype(int) if not is_regression else y_c[splits[0][1]]
+            # All bars except a purged validation slice for early stopping.
+            fit_idx, val_idx = inner_validation_split(len(X_c), cfg)
+            X_tr_full, X_te_full = X_c.iloc[fit_idx], X_c.iloc[val_idx]
+            y_tr_full, y_te_full = y_all[fit_idx], y_all[val_idx]
             if model_name == "catboost":
                 mdl = _train_catboost(X_tr_full, y_tr_full, X_te_full, y_te_full, cfg, seed=99)
             elif model_name == "xgboost":
@@ -2474,7 +2619,8 @@ def train_model(
 def cost_settings(cfg: MLConfig = ML_CFG) -> dict[str, float]:
     """Single source of truth for trading costs (v4.3).
 
-    Used by label generation, the backtest and the decision gate. Defaults: 0.1% commission per side + 5 bps slippage
+    Used by label generation, the backtest, Kronos evaluation and the
+    decision gate. Defaults: 0.1% commission per side + 5 bps slippage
     per side, so the round-trip cost is 0.30%.
     """
     fee = float(cfg.backtest_commission)
@@ -2507,6 +2653,7 @@ def ml_score_to_size_mult(score, cfg=ML_CFG) -> float:
 def apply_ml_filter(
     signals, df, vp, trained_model, cfg=ML_CFG,
     lob_feed=None, multi_tf_data=None, price_data=None,
+    kronos_features=None,
 ) -> tuple[list[dict], Optional[PortfolioRisk]]:
     """v4.0: Returns (enriched_signals, portfolio_risk)."""
     if not signals: return signals, None
@@ -2519,7 +2666,8 @@ def apply_ml_filter(
             continue
 
         feat_dict = engineer_features(df, vp, signal=sig, cfg=cfg,
-                                      lob_feed=lob_feed, multi_tf_data=multi_tf_data)
+                                      lob_feed=lob_feed, multi_tf_data=multi_tf_data,
+                                      kronos_features=kronos_features)
 
         # v4.0: Regime-aware prediction
         regime = detect_regime(df)
@@ -2813,6 +2961,8 @@ class BacktestResult:
     reconciliation_error: float = 0.0
     simplified_margin: bool = True     # no maintenance margin / liquidation model
     flat_funding: bool = True          # flat funding rate, not real funding history
+    # v4.3.2: bars scanned while flat, signals, approvals and reject reasons
+    scan_counts: dict     = field(default_factory=dict)
 
 
 def _bootstrap_ci(values, stat_fn, n_resamples: int = 2000, seed: int = 42):
@@ -2830,22 +2980,35 @@ def _bootstrap_ci(values, stat_fn, n_resamples: int = 2000, seed: int = 42):
     return float(np.percentile(boots, 2.5)), float(np.percentile(boots, 97.5))
 
 
+def _kronos_signal(price: float, atr: float, row: Optional[dict], cfg: MLConfig) -> list[dict]:
+    """Kronos-only candidate (arm B): sign of the expected move, ATR stop and target."""
+    exp = float((row or {}).get("kronos_exp_ret_pct", np.nan))
+    if not np.isfinite(exp) or exp == 0:
+        return []
+    side = 1.0 if exp > 0 else -1.0
+    return [{
+        "dir": "LONG" if exp > 0 else "SHORT", "entry": price,
+        "stop": price - side * cfg.sl_atr_mult * atr, "tp1": price + side * cfg.tp_atr_mult * atr,
+        "rr": cfg.tp_atr_mult / cfg.sl_atr_mult, "level": "KRONOS", "size_mult": 0.7,
+    }]
+
+
 def run_backtest(
     df: pd.DataFrame,
     trained_model: TrainedModel,
     vp: Optional[dict] = None,
     cfg: MLConfig = ML_CFG,
     initial_capital: float = 10000.0,
+    kronos_df: Optional[pd.DataFrame] = None,
+    signal_source: str = "vp",
 ) -> BacktestResult:
     """
     v4.3.1: The backtest calls the same ``decide_bar`` function as the Live tab.
 
       - Signals come from generate_vp_signals() on a past-only VP per bar.
       - Each signal goes through decide_bar() with the ML score, ATR% and the
-        regime context for that bar. No private backtest rule.
-      - Entry is at the CLOSE of the next bar (same as paper: the price
-        visible when that bar closes). The entry bar is not used to mark
-        stop or target.
+        Kronos features for that bar. No private backtest rule.
+      - Entry is at the OPEN of the next bar (live you act after the close).
       - PnL is NET: entry fee + exit fee are in every trade. The entry fee is
         taken from capital at entry and again in the trade record, so
         ``capital - initial_capital == sum(pnl) - funding_total``.
@@ -2853,12 +3016,21 @@ def run_backtest(
         position at a time. Margin is simplified (no maintenance margin).
       - Walk-forward out-of-fold scores are used when the model has them,
         otherwise in-sample scores (optimistic, shown as a warning in the UI).
+      - ``signal_source="kronos"`` (comparison arm B) ignores the VP signal and
+        the ML score: direction is the sign of the expected move, with the
+        sl_atr_mult / tp_atr_mult distances. The Kronos gate still applies.
     """
-    from decision_engine import decide_bar
+    from decision_engine import (
+        decide_bar, kronos_features_enabled, kronos_gate_enabled, reason_category,
+    )
+    from kronos_engine import load_calibration
 
+    if signal_source not in ("vp", "kronos"):
+        raise ValueError("signal_source must be 'vp' or 'kronos'.")
     if trained_model is None or not trained_model.is_valid:
         return BacktestResult()
 
+    scan: dict[str, Any] = {"bars": 0, "signals": 0, "approved": 0, "rejects": {}}
     capital = initial_capital
     equity_curve: list[float] = [capital]
     trade_log: list[dict] = []
@@ -2866,7 +3038,10 @@ def run_backtest(
     slippage_total = 0.0
     funding_total = 0.0
 
-    X = build_feature_matrix(df, None, cfg)
+    X = build_feature_matrix(
+        df, None, cfg,
+        kronos_df=kronos_df if kronos_features_enabled(cfg) else None,
+    )
     if X.empty:
         return BacktestResult()
 
@@ -2887,6 +3062,7 @@ def run_backtest(
         except Exception:
             return BacktestResult()
 
+    opens   = df["open"].to_numpy(dtype=float)
     highs   = df["high"].to_numpy(dtype=float)
     lows    = df["low"].to_numpy(dtype=float)
     closes  = df["close"].to_numpy(dtype=float)
@@ -2904,6 +3080,22 @@ def run_backtest(
     position = None
     pending = None
     score_map = scores.to_dict()
+    gate_on = kronos_gate_enabled(cfg)
+    calibration = load_calibration() if gate_on else None
+    k_index: dict[Any, dict[str, float]] = {}
+    if gate_on and kronos_df is not None and len(kronos_df) > 0:
+        k_al = kronos_df.reindex(df.index)
+        k_index = k_al.to_dict(orient="index")
+
+    def _kronos_row(ts):
+        row = k_index.get(ts)
+        if not row:
+            return None
+        vals = {str(k): float(v) for k, v in row.items()}
+        if all(not np.isfinite(v) for v in vals.values()):
+            return None
+        return vals
+
     def _close_position(exit_kind: str, fill: float, slip_abs: float, bar_time, bar_idx: int) -> None:
         nonlocal capital, commission_total, slippage_total, position
         pos = position
@@ -2929,22 +3121,21 @@ def run_backtest(
             "slippage": pos["entry_slip_usd"] + exit_slip_usd,
             "bars": bar_idx - pos["entry_idx"], "ml_score": pos["ml_score"],
             "level": pos["level"], "rr": pos["rr"], "size": pos["size"],
+            "stop": pos["stop"], "notional": notional,
         })
         position = None
 
     for i in range(n):
         bar_time = df.index[i]
 
-        # 1) Enter a pending signal at this bar's close (bar after the signal).
-        # Same rule as the paper runner: the next bar's close is the price
-        # visible at the time of the fill.
+        # 1) Enter a pending signal at this bar's open (bar after the signal)
         if pending is not None and position is None:
             sig = pending
             pending = None
-            c = closes[i]
-            if np.isfinite(c) and c > 0:
-                slip = abs(rng.normal(0, cfg.backtest_slippage_bps / 10000 * c))
-                fill = c + slip if sig["dir"] == "LONG" else c - slip
+            o = opens[i]
+            if np.isfinite(o) and o > 0:
+                slip = abs(rng.normal(0, cfg.backtest_slippage_bps / 10000 * o))
+                fill = o + slip if sig["dir"] == "LONG" else o - slip
                 stop, tp = sig["stop"], sig["tp"]
                 gap_ok = (stop < fill < tp) if sig["dir"] == "LONG" else (tp < fill < stop)
                 if gap_ok:
@@ -2965,10 +3156,8 @@ def run_backtest(
                             "level": sig["level"], "rr": sig["rr"],
                         }
 
-        # 2) Manage an open position with this bar's high/low.
-        # The entry bar is skipped: a position filled at its close is managed
-        # from the next bar on (same as paper mark with exclude_ids).
-        if position is not None and i > position["entry_idx"]:
+        # 2) Manage an open position with this bar's high/low
+        if position is not None:
             bars_held = i - position["entry_idx"]
             if bars_held > 0 and funding_every > 0 and bars_held % funding_every == 0:
                 funding = position["notional"] * cfg.backtest_funding_rate
@@ -2990,21 +3179,31 @@ def run_backtest(
                 _close_position("LIQUIDATION", closes[i], 0.0, bar_time, i)
                 break
 
-        # 3) Look for a new signal at this bar close (scored bars only).
-        # Need at least vp_window closed bars, same as the runner (NO_TRADE before).
-        if (position is None and pending is None and i + 1 < n
-                and i + 1 >= window and bar_time in score_map):
+        # 3) Look for a new signal at this bar close (scored bars only)
+        if position is None and pending is None and i + 1 < n and bar_time in score_map:
             sc = float(score_map[bar_time])
             atr_i = atrs[i]
             if np.isfinite(sc) and np.isfinite(atr_i) and atr_i > 0 and closes[i] > 0:
-                vp_i = _vp_arrays_at(highs, lows, vols, i, bins=80, max_bars=window)
-                sigs = generate_vp_signals(closes[i], vp_i, atr_i)
+                scan["bars"] += 1
+                k_row = _kronos_row(bar_time) if gate_on else None
+                if signal_source == "kronos":
+                    sigs = _kronos_signal(closes[i], atr_i, k_row, cfg)
+                else:
+                    vp_i = _vp_arrays_at(highs, lows, vols, i, bins=80, max_bars=window)
+                    sigs = generate_vp_signals(closes[i], vp_i, atr_i)
                 if sigs:
+                    scan["signals"] += 1
                     best = max(sigs, key=lambda s: float(s.get("rr", 0.0)))
                     # Shared decision rule: identical to the Live tab.
-                    dec = decide_bar(best, sc, atr_i / closes[i] * 100.0, cfg,
-                                     model_valid=True)
+                    dec = decide_bar(
+                        best, sc, atr_i / closes[i] * 100.0,
+                        k_row, cfg, model_valid=signal_source == "vp", calibration=calibration,
+                    )
+                    if dec.action not in ("LONG", "SHORT"):
+                        for cat in {reason_category(r) for r in dec.reasons}:
+                            scan["rejects"][cat] = scan["rejects"].get(cat, 0) + 1
                     if dec.action in ("LONG", "SHORT") and dec.size_factor > 0:
+                        scan["approved"] += 1
                         pending = {
                             "dir": dec.action, "stop": float(dec.stop), "tp": float(dec.tp),
                             "ml_score": sc, "level": dec.level,
@@ -3072,6 +3271,7 @@ def run_backtest(
         reconciliation_error=float(recon_err),
         simplified_margin=True,
         flat_funding=True,
+        scan_counts=scan,
     )
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3115,15 +3315,15 @@ def summarize_fold_results(fold_results: list) -> dict:
         vals = [getattr(fr, m, np.nan) for fr in fold_results]
         summary[f"mean_{m}"] = float(np.nanmean(vals))
         summary[f"std_{m}"] = float(np.nanstd(vals))
-    
+
     best_iters = [fr.best_iteration for fr in fold_results if fr.best_iteration > 0]
     if best_iters:
         summary["mean_best_iteration"] = float(np.mean(best_iters))
-        
+
     regimes = [fr.regime for fr in fold_results if hasattr(fr, 'regime') and fr.regime]
     if regimes:
         summary["regimes"] = list(set(regimes))
-        
+
     return summary
 
 
@@ -3136,11 +3336,11 @@ def shap_explanation(
     # Guard against None or empty DataFrames
     if X_sample is None or (isinstance(X_sample, pd.DataFrame) and X_sample.empty):
         return None
-        
+
     shap_mod, ok = _try_import("shap")
     if not ok or not trained_model.is_valid:
         return None
-        
+
     X = X_sample.tail(max_samples).reindex(columns=trained_model.feature_names)
     try:
         explainer = shap_mod.TreeExplainer(trained_model.model)

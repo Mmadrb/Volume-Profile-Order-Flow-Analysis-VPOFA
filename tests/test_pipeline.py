@@ -124,7 +124,7 @@ def test_training_and_backtest_mirror_the_signal_rule():
     closes = df["close"].to_numpy(dtype=float)
     atrs = df["atr_smoothed"].to_numpy(dtype=float)
     for t in res.trade_log:
-        # Signal bar, then entry at the NEXT bar close (same rule as paper).
+        # Signal bar, then entry at the NEXT bar open.
         i = int(df.index.get_loc(t["signal_time"]))
         assert int(df.index.get_loc(t["entry_time"])) == i + 1
         assert t["entry_time"] > t["signal_time"]
@@ -134,10 +134,8 @@ def test_training_and_backtest_mirror_the_signal_rule():
         assert t["direction"] == best["dir"]
         assert t["level"] == best["level"]
         assert float(t["ml_score"]) >= cfg.min_ml_score
-        c = float(df["close"].iloc[i + 1])
-        # Entry is the next close plus random adverse slippage N(0, 5 bps).
-        # 20 bps is 4 standard deviations, so a valid fill never exceeds it.
-        assert abs(t["entry"] - c) / c <= 0.002
+        o = float(df["open"].iloc[i + 1])
+        assert abs(t["entry"] - o) / o <= 0.001
     for a, b in zip(res.trade_log, res.trade_log[1:]):
         assert b["entry_time"] >= a["exit_time"]
 
@@ -150,3 +148,32 @@ def test_small_training_reports_needed_candles():
     trained = mp.train_model(X, y, "TEST/USDT", "1h", cfg)
     assert not trained.is_valid
     assert "Not enough data" in trained.error
+
+
+def test_training_labels_never_reach_the_test_fold():
+    """v4.3.2: the gap before a test fold is at least the label horizon."""
+    cfg = mp.MLConfig(label_horizon=25, embargo_bars=10, n_folds=3)
+    assert mp.effective_embargo(cfg) == 25
+    assert mp.effective_embargo(mp.MLConfig()) == 10
+    df = make_df(560)
+    y = mp.generate_labels(df, cfg)
+    X = mp.build_feature_matrix(df, None, cfg)
+    trained = mp.train_model(X, y, "TEST/USDT", "1h", cfg)
+    assert trained.is_valid, trained.error
+    for fr in trained.fold_results:
+        assert fr.train_end + cfg.label_horizon < fr.test_start
+
+
+def test_ensemble_early_stopping_never_sees_the_test_fold(monkeypatch):
+    cfg = mp.MLConfig(use_ensemble=True, ensemble_models=("lightgbm", "catboost"), n_folds=3)
+    df = make_df(500)
+    seen = []
+    monkeypatch.setattr(mp, "_train_catboost",
+                        lambda Xt, yt, Xv, yv, cfg, seed=0: seen.append((Xt.index, Xv.index)))
+    trained = mp.train_model(mp.build_feature_matrix(df, None, cfg), mp.generate_labels(df, cfg),
+                             "TEST/USDT", "1h", cfg)
+    assert trained.is_valid, trained.error
+    rows = trained.oof_scores.index
+    assert len(seen) == 4                       # 3 folds + the final model
+    for (fit, val), fr in zip(seen, trained.fold_results):
+        assert fit.max() < val.min() and val.max() < rows[fr.test_start]

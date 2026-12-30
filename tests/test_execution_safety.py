@@ -21,9 +21,11 @@ class FakeExchange:
         self.fail_submit = fail_submit
         self.orders: list[dict] = []
         self.cancelled: list[str] = []
-        self.filled_orders: dict[str, dict] = {}
         self.next_id = 1
         self.ticker = 100.0
+        self.triggered: dict[str, dict] = {}
+        self.flat = False
+        self.fail_close = False
 
     def set_sandbox_mode(self, on):
         pass
@@ -35,6 +37,8 @@ class FakeExchange:
         params = params or {}
         if self.fail_submit and type_ == "market" and not params.get("reduceOnly"):
             raise RuntimeError("exchange down")
+        if self.fail_close and type_ == "market" and params.get("reduceOnly"):
+            raise RuntimeError("close rejected")
         if type_ in self.fail_types:
             raise RuntimeError(f"{type_} rejected")
         oid = f"oid{self.next_id}"
@@ -53,17 +57,19 @@ class FakeExchange:
         if order_id is None:
             ocid = params.get("origClientOrderId")
             return self._pending_replies[ocid]
-        if order_id in self.filled_orders:
-            info = self.filled_orders[order_id]
-            return {"id": order_id, "status": info.get("status", "closed"),
-                    "filled": info.get("filled", 1.0),
-                    "average": info.get("average"), "price": info.get("average")}
-        return {"id": order_id, "status": "open", "filled": 0, "average": None}
+        # Binance conditional orders are visible only with trigger=True.
+        if not params.get("trigger"):
+            raise RuntimeError("order does not exist")
+        return self.triggered.get(order_id, {"id": order_id, "status": "open", "filled": 0})
 
     _pending_replies: dict = {}
 
-    def cancel_order(self, order_id, symbol):
+    def cancel_order(self, order_id, symbol, params=None):
+        assert (params or {}).get("trigger"), "conditional orders need trigger=True"
         self.cancelled.append(order_id)
+
+    def fetch_positions(self, symbols):
+        return [{"contracts": 0.0 if self.flat else 1.0}]
 
 
 def _testnet_cfg(tmp_path, monkeypatch, **env):
@@ -278,12 +284,6 @@ def test_partial_open_order_is_marked_unknown_and_blocks_symbol(tmp_path, monkey
     assert code == 200 and payload.get("unknown") is True
     row = svc.store.trade_by_client_order_id("pf-2")
     assert row["status"] == "UNKNOWN"
-    # A partially filled real position must still have protective orders.
-    assert row["stop_order_id"] and row["tp_order_id"]
-    assert row["fill_qty"] == pytest.approx(row["qty"])
-    assert row["entry"] == pytest.approx(100.05)
-    assert any(o["type"] == "STOP_MARKET" for o in fake.orders)
-    assert any(o["type"] == "TAKE_PROFIT_MARKET" for o in fake.orders)
     code2, payload2 = svc.place_order(_body(client_order_id="pf-3"))
     assert code2 == 400
     assert ("already exists" in payload2["reason"]
@@ -313,14 +313,184 @@ def test_reconcile_resolves_pending_rows_from_exchange(tmp_path, monkeypatch):
     rec = svc.reconcile()
     assert rec["ok"] is True
     assert any(m.get("status") == "open" for m in rec["mismatches"])
-    # The OPEN row from the reconcile has no stop order id yet -> also a mismatch.
-    assert any("stop" in str(m.get("issue", "")) for m in rec["mismatches"])
+    # v4.3.2: the recovered fill gets its protective orders at once.
+    assert [o["type"] for o in fake.orders] == ["STOP_MARKET", "TAKE_PROFIT_MARKET"]
     filled = svc.store.trade_by_client_order_id("r-filled")
     assert filled["status"] == "OPEN" and filled["entry"] == pytest.approx(101.0)
     assert filled["fill_qty"] == pytest.approx(2.0)
+    assert filled["stop_order_id"] and filled["tp_order_id"]
     assert svc.store.trade_by_client_order_id("r-cancel")["status"] == "CANCELLED"
     assert svc.store.trade_by_client_order_id("r-open")["status"] == "PENDING"
     assert svc.store.metrics()["reconcile_mismatches"] >= 1
+
+
+# ── exits on the exchange (v4.3.2) ───────────────────────────────────────────
+
+def _open_testnet(tmp_path, monkeypatch, **env):
+    cfg = _testnet_cfg(tmp_path, monkeypatch, **env)
+    fake = FakeExchange(fill_price=100.0)
+    monkeypatch.setattr(es, "_testnet_exchange", lambda cfg: fake)
+    monkeypatch.setattr(es, "FILL_POLL_SECONDS", 0.0)
+    svc = es.ExecutionService(cfg)
+    code, payload = svc.place_order(_body(client_order_id="e1"))
+    assert code == 200 and payload["trade"]["status"] == "OPEN", payload
+    return svc, fake, payload["trade"]
+
+
+def _closes(fake):
+    return [o for o in fake.orders if o["type"] == "market" and o["params"].get("reduceOnly")]
+
+
+@pytest.mark.parametrize("action", ["kill", "close"])
+def test_kill_and_close_flatten_the_exchange_position(tmp_path, monkeypatch, action):
+    svc, fake, t = _open_testnet(tmp_path, monkeypatch)
+    fake.fill_price = 101.0
+    if action == "kill":
+        code, res = svc.kill({"close_all": True})
+        assert res["errors"] == []
+    else:
+        code, res = svc.close({"trade_id": t["id"]})
+    assert code == 200 and res["ok"] is True
+    assert len(_closes(fake)) == 1
+    assert _closes(fake)[0]["side"] == "sell" and _closes(fake)[0]["amount"] == t["qty"]
+    assert _closes(fake)[0]["symbol"] == "BTC/USDT:USDT"
+    assert set(fake.cancelled) == {t["stop_order_id"], t["tp_order_id"]}
+    row = svc.store.trade_by_id(t["id"])
+    assert row["status"] == "CLOSED" and row["exit_price"] == pytest.approx(101.0)
+
+
+@pytest.mark.parametrize("action", ["kill", "close"])
+def test_failed_exit_keeps_row_open_and_stop_in_place(tmp_path, monkeypatch, action):
+    svc, fake, t = _open_testnet(tmp_path, monkeypatch)
+    fake.fail_close = True
+    if action == "kill":
+        _, res = svc.kill({"close_all": True})
+        assert res["errors"][0]["id"] == t["id"] and res["closed"] == []
+        assert svc.store.account()["halted"] is True
+    else:
+        code, res = svc.close({"trade_id": t["id"]})
+        assert code == 500
+    assert res["ok"] is False
+    assert fake.cancelled == []
+    assert svc.store.trade_by_id(t["id"])["status"] == "OPEN"
+
+
+def test_partial_exit_is_not_recorded_as_closed(tmp_path, monkeypatch):
+    svc, fake, t = _open_testnet(tmp_path, monkeypatch)
+    fake.filled_ratio = 0.5
+    code, res = svc.close({"trade_id": t["id"]})
+    assert code == 500 and "still open" in res["reason"]
+    assert svc.store.trade_by_id(t["id"])["status"] == "OPEN" and fake.cancelled == []
+
+
+def test_exit_of_an_already_flat_position_closes_the_row(tmp_path, monkeypatch):
+    svc, fake, t = _open_testnet(tmp_path, monkeypatch)
+    fake.fail_close, fake.flat, fake.ticker = True, True, 99.0
+    code, res = svc.close({"trade_id": t["id"]})
+    assert code == 200 and res["trade"]["exit_price"] == pytest.approx(99.0)
+
+
+@pytest.mark.parametrize("column,reason,price", [("stop_order_id", "SL", 97.9), ("tp_order_id", "TP", 106.1)])
+def test_reconcile_and_mark_record_exchange_exits(tmp_path, monkeypatch, column, reason, price):
+    svc, fake, t = _open_testnet(tmp_path, monkeypatch)
+    # A price in the /mark body never closes a testnet trade by itself.
+    _, res = svc.mark({"prices": {"BTC/USDT": 1.0}})
+    assert res["closed"] == [] and svc.store.trade_by_id(t["id"])["status"] == "OPEN"
+    # Triggered, but the fill is not confirmed: stay open and report it.
+    fake.triggered[t[column]] = {"id": t[column], "status": "closed", "filled": 0}
+    assert "not confirmed" in svc.reconcile()["mismatches"][0]["issue"]
+    fake.triggered[t[column]] = {"id": t[column], "status": "closed", "filled": t["qty"],
+                                 "average": None, "info": {"actualPrice": str(price)}}
+    _, res = svc.mark({})
+    assert [c["exit_reason"] for c in res["closed"]] == [reason]
+    row = svc.store.trade_by_id(t["id"])
+    assert row["status"] == "CLOSED" and row["exit_price"] == pytest.approx(price)
+    assert t["tp_order_id" if reason == "SL" else "stop_order_id"] in fake.cancelled
+    assert svc.place_order(_body(client_order_id="e2"))[0] == 200   # the slot is free again
+
+
+def test_entry_timeout_keeps_the_slot_and_reconcile_protects_the_fill(tmp_path, monkeypatch):
+    cfg = _testnet_cfg(tmp_path, monkeypatch)
+    fake = FakeExchange(fill_price=100.0)
+    monkeypatch.setattr(es, "_testnet_exchange", lambda cfg: fake)
+    svc = es.ExecutionService(cfg)
+    real_create = fake.create_order
+
+    def _timeout(*a, **k):
+        raise TimeoutError("read timed out")
+    fake.create_order = _timeout
+    code, res = svc.place_order(_body(client_order_id="to1"))
+    assert code == 200 and res["unknown"] is True and res["trade"]["status"] == "PENDING"
+    assert svc.place_order(_body(client_order_id="to2"))[0] == 400     # slot is held
+    fake.create_order = real_create
+    assert svc.reconcile()["mismatches"]                               # not visible yet
+    assert svc.store.trade_by_client_order_id("to1")["status"] == "PENDING"
+    fake._pending_replies = {es._exchange_client_id("to1"): {
+        "id": "ex9", "status": "closed", "filled": 5.0, "average": 100.1}}
+    assert svc.reconcile()["mismatches"] == []
+    row = svc.store.trade_by_client_order_id("to1")
+    assert row["status"] == "OPEN" and row["stop_order_id"] and row["entry"] == pytest.approx(100.1)
+
+
+def test_order_the_exchange_never_received_is_released_after_the_grace_time(tmp_path, monkeypatch):
+    ccxt = pytest.importorskip("ccxt")
+    cfg = _testnet_cfg(tmp_path, monkeypatch)
+    fake = FakeExchange()
+    monkeypatch.setattr(es, "_testnet_exchange", lambda cfg: fake)
+
+    def _missing(*a, **k):
+        raise ccxt.OrderNotFound("no such order")
+    fake.fetch_order = _missing
+    svc = es.ExecutionService(cfg)
+    tid = svc.store.reserve_order(
+        {"symbol": "BTC/USDT", "side": "BUY", "qty": 1.0, "planned_price": 100.0, "stop": 98.0,
+         "tp": 106.0, "client_order_id": "gone"}, 1, 100.0)
+    svc.reconcile()
+    assert svc.store.trade_by_id(tid)["status"] == "PENDING"
+    monkeypatch.setattr(es, "NOT_FOUND_GRACE_SECONDS", -1.0)
+    svc.reconcile()
+    assert svc.store.trade_by_id(tid)["status"] == "FAILED"
+    assert es._may_have_executed(ccxt.RequestTimeout("x"))
+    assert not es._may_have_executed(ccxt.InsufficientFunds("x"))
+
+
+def test_failed_emergency_close_holds_the_slot_and_halts(tmp_path, monkeypatch):
+    cfg = _testnet_cfg(tmp_path, monkeypatch)
+    fake = FakeExchange(fail_types=("STOP_MARKET",))
+    fake.fail_close = True
+    monkeypatch.setattr(es, "_testnet_exchange", lambda cfg: fake)
+    svc = es.ExecutionService(cfg)
+    code, res = svc.place_order(_body(client_order_id="u1"))
+    assert code == 500 and "EMERGENCY CLOSE FAILED" in res["reason"]
+    assert svc.store.trade_by_client_order_id("u1")["status"] == "UNKNOWN"
+    assert svc.store.account()["halted"] is True
+
+
+def test_rows_of_another_mode_never_reach_the_exchange(tmp_path, monkeypatch):
+    paper = _paper_service(tmp_path, monkeypatch)
+    code, res = paper.place_order(_body(client_order_id="pp"))
+    assert code == 200
+    cfg = _testnet_cfg(tmp_path, monkeypatch)
+    fake = FakeExchange()
+    monkeypatch.setattr(es, "_testnet_exchange", lambda cfg: fake)
+    svc = es.ExecutionService(cfg)
+    assert svc.reconcile()["mismatches"] == []
+    assert svc.close({"trade_id": res["trade"]["id"]})[0] == 400
+    assert svc.kill({"close_all": True})[1]["ok"] is False
+    assert fake.orders == []
+
+
+def test_testnet_uses_the_usdm_futures_client(tmp_path, monkeypatch):
+    pytest.importorskip("ccxt")
+    monkeypatch.delenv("VPOFA_EXCHANGE", raising=False)
+    cfg = _testnet_cfg(tmp_path, monkeypatch)
+    ex = es._testnet_exchange(cfg)
+    assert ex.id == "binanceusdm" and "testnet" in ex.urls["api"]["fapiPrivate"]
+    assert es._testnet_exchange(cfg) is ex
+    assert es._exchange_symbol("BTC/USDT") == es._exchange_symbol("BTC/USDT:USDT") == "BTC/USDT:USDT"
+    monkeypatch.setenv("VPOFA_EXCHANGE", "binance")
+    with pytest.raises(es.RiskError):
+        es._testnet_exchange(es.Config())
 
 
 # ── metrics and DNS migration ────────────────────────────────────────────────
@@ -336,52 +506,6 @@ def test_metrics_endpoint_and_counts(tmp_path, monkeypatch):
     assert m["rejects"] >= 1
     assert m["by_status"].get("OPEN") == 1
     assert "reconcile_mismatches" in m
-
-
-def test_testnet_mark_needs_exchange_confirmation_before_closing(tmp_path, monkeypatch):
-    """Testnet /mark must not close a DB row from candle high/low alone."""
-    cfg = _testnet_cfg(tmp_path, monkeypatch)
-    fake = FakeExchange(fill_price=100.05)
-    monkeypatch.setattr(es, "_testnet_exchange", lambda cfg: fake)
-    svc = es.ExecutionService(cfg)
-    code, payload = svc.place_order(_body(client_order_id="tm-1"))
-    assert code == 200 and payload["ok"], payload
-    tid = payload["trade"]["id"]
-    stop_id = payload["trade"]["stop_order_id"]
-    # A bar touches stop and target, but the exchange reports both orders open.
-    code, m = svc.mark({"bars": {"BTC/USDT:1h": {"high": 200.0, "low": 1.0}}})
-    assert code == 200 and m["closed"] == [] and m["confirmed_by_exchange"] is True
-    assert svc.store.trade_by_id(tid)["status"] == "OPEN"
-    # Exchange confirms the stop order filled: now the row closes at the exchange price.
-    fake.filled_orders[stop_id] = {"average": 97.9, "filled": 1.0, "status": "closed"}
-    code, m2 = svc.mark({"bars": {"BTC/USDT:1h": {"high": 200.0, "low": 1.0}}})
-    assert [c["id"] for c in m2["closed"]] == [tid]
-    row = svc.store.trade_by_id(tid)
-    assert row["status"] == "CLOSED" and row["exit_reason"] == "SL"
-    assert row["exit_price"] == pytest.approx(97.9)
-
-
-def test_testnet_close_requires_confirmed_exchange_fill(tmp_path, monkeypatch):
-    cfg = _testnet_cfg(tmp_path, monkeypatch)
-
-    class _OpenCloseExchange(FakeExchange):
-        def create_order(self, symbol, type_, side, amount, price=None, params=None):
-            out = super().create_order(symbol, type_, side, amount, price, params)
-            if params and params.get("reduceOnly") and type_ == "market":
-                out["status"] = "open"
-                out["filled"] = 0.0
-                out["average"] = None
-            return out
-
-    fake = _OpenCloseExchange(fill_price=100.05)
-    monkeypatch.setattr(es, "_testnet_exchange", lambda cfg: fake)
-    svc = es.ExecutionService(cfg)
-    code, payload = svc.place_order(_body(client_order_id="tc-1"))
-    assert code == 200
-    tid = payload["trade"]["id"]
-    code, resp = svc.close({"trade_id": tid, "price": 100.5, "reason": "TIME_EXIT"})
-    assert code == 502 and resp["ok"] is False
-    assert svc.store.trade_by_id(tid)["status"] == "OPEN"
 
 
 def test_old_trades_table_is_migrated(tmp_path, monkeypatch):

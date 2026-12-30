@@ -1,7 +1,8 @@
-# VPOFA v4.4 — pinned versions (tested environment, 2026-12-27, Python 3.12)
+# VPOFA v4.3.1 — pinned versions (tested environment, 2026-12-26, Python 3.12)
 # The requirements*.txt files give version ranges. Install this file when you
-# need a known-good set of packages:
+# need a known-good set of optional packages:
 #   .venv/bin/pip install -r "VPOFA v4.0/constraints.txt"
+# CPU-only PyTorch: install torch from https://download.pytorch.org/whl/cpu first.
 
 # Core ML
 numpy==2.5.5
@@ -19,3 +20,9 @@ plotly==7.3.0
 ccxt==4.5.99
 requests==2.34.2
 pytest==9.2.0
+
+# Optional Kronos stack (vendor/kronos, CPU)
+torch==2.16.0
+einops==0.8.1
+safetensors==0.6.2
+tqdm==4.70.2
